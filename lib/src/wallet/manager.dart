@@ -5,6 +5,7 @@ import 'dart:isolate';
 
 import 'package:hex/hex.dart';
 import 'package:path/path.dart' as path;
+import 'package:znn_sdk_dart/src/argon2/argon2.dart';
 import 'package:znn_sdk_dart/src/global.dart';
 import 'package:znn_sdk_dart/src/wallet/constants.dart';
 import 'package:znn_sdk_dart/src/wallet/exceptions.dart';
@@ -22,18 +23,55 @@ class SaveKeyStoreArguments {
   final String password;
   final String name;
   final SendPort port;
+  final String? argon2LibraryPath;
 
-  SaveKeyStoreArguments(this.store, this.password, this.name, this.port);
+  SaveKeyStoreArguments(
+    this.store,
+    this.password,
+    this.name,
+    this.port, {
+    this.argon2LibraryPath,
+  });
 }
 
-void saveKeyStoreFunction(SaveKeyStoreArguments args) async {
-  var baseAddress = await (await args.store.getAccount()).getAddress();
-  var encrypted = await EncryptedFile.encrypt(
-      HEX.decode(args.store.entropy), args.password, metadata: {
-    baseAddressKey: baseAddress.toString(),
-    walletTypeKey: keyStoreWalletType
-  });
-  args.port.send(json.encode(encrypted));
+class _SaveKeyStoreSuccess {
+  final String encoded;
+
+  const _SaveKeyStoreSuccess(this.encoded);
+}
+
+class _SaveKeyStoreFailure {
+  final Object error;
+  final String stackTrace;
+
+  const _SaveKeyStoreFailure(this.error, this.stackTrace);
+}
+
+Future<void> saveKeyStoreFunction(SaveKeyStoreArguments args) async {
+  try {
+    if (args.argon2LibraryPath != null) {
+      configureArgon2LibraryLoader(null, libraryPath: args.argon2LibraryPath);
+    }
+    final baseAddress = await (await args.store.getAccount()).getAddress();
+    final encrypted = await EncryptedFile.encrypt(
+      HEX.decode(args.store.entropy),
+      args.password,
+      metadata: {
+        baseAddressKey: baseAddress.toString(),
+        walletTypeKey: keyStoreWalletType,
+      },
+    );
+    args.port.send(_SaveKeyStoreSuccess(json.encode(encrypted)));
+  } catch (error, stackTrace) {
+    final stackString = stackTrace.toString();
+    try {
+      args.port.send(_SaveKeyStoreFailure(error, stackString));
+    } catch (_) {
+      args.port.send(
+        _SaveKeyStoreFailure(ZnnSdkException(error.toString()), stackString),
+      );
+    }
+  }
 }
 
 class KeyStoreManager implements WalletManager {
@@ -41,38 +79,84 @@ class KeyStoreManager implements WalletManager {
 
   KeyStoreManager({required this.walletPath});
 
-  Future<KeyStoreDefinition> saveKeyStore(KeyStore store, String password,
-      {String? name}) async {
+  Future<KeyStoreDefinition> saveKeyStore(
+    KeyStore store,
+    String password, {
+    String? name,
+  }) async {
     name ??= (await store.getKeyPair(0).address).toString();
 
     final port = ReceivePort();
+    final completer = Completer<String>();
+    StreamSubscription<dynamic>? sub;
+    Isolate? isolate;
 
-    final args = SaveKeyStoreArguments(store, password, name, port.sendPort);
-    Isolate? isolate = await Isolate.spawn<SaveKeyStoreArguments>(
-        saveKeyStoreFunction, args,
-        onError: port.sendPort, onExit: port.sendPort);
-
-    StreamSubscription? sub;
-    var completer = Completer<KeyStoreDefinition>();
-
-    sub = port.listen((data) async {
-      if (data != null) {
-        if (data is String) {
-          logger.info(data);
-          var location = File(path.join(walletPath.path, name));
-          await location.writeAsString(data);
-          completer.complete(KeyStoreDefinition(file: location));
+    final String encoded;
+    try {
+      sub = port.listen((Object? message) {
+        if (completer.isCompleted) {
+          return;
+        }
+        if (message is _SaveKeyStoreSuccess) {
+          completer.complete(message.encoded);
+        } else if (message is _SaveKeyStoreFailure) {
+          completer.completeError(
+            message.error,
+            message.stackTrace.isNotEmpty
+                ? StackTrace.fromString(message.stackTrace)
+                : StackTrace.current,
+          );
+        } else if (message is List && message.length == 2) {
+          final errorDescription =
+              message[0]?.toString() ?? 'Unknown KeyStore save isolate error';
+          final stackDescription = message[1]?.toString() ?? '';
+          completer.completeError(
+            RemoteError(errorDescription, stackDescription),
+            stackDescription.isNotEmpty
+                ? StackTrace.fromString(stackDescription)
+                : StackTrace.current,
+          );
+        } else if (message == null) {
+          completer.completeError(
+            StateError(
+              'KeyStore save isolate exited without returning a result',
+            ),
+          );
         } else {
-          throw data;
+          completer.completeError(
+            StateError(
+              'Unexpected message from KeyStore save isolate: $message',
+            ),
+          );
         }
-        await sub?.cancel();
-        if (isolate != null) {
-          isolate!.kill(priority: Isolate.immediate);
-          isolate = null;
-        }
-      }
-    });
-    return completer.future;
+      });
+
+      final args = SaveKeyStoreArguments(
+        store,
+        password,
+        name,
+        port.sendPort,
+        argon2LibraryPath: configuredArgon2LibraryPath,
+      );
+      isolate = await Isolate.spawn<SaveKeyStoreArguments>(
+        saveKeyStoreFunction,
+        args,
+        onError: port.sendPort,
+        onExit: port.sendPort,
+        errorsAreFatal: true,
+      );
+
+      encoded = await completer.future;
+    } finally {
+      await sub?.cancel();
+      port.close();
+      isolate?.kill(priority: Isolate.immediate);
+    }
+
+    logger.info(encoded);
+    final location = File(path.join(walletPath.path, name));
+    await location.writeAsString(encoded);
+    return KeyStoreDefinition(file: location);
   }
 
   Future<KeyStore> readKeyStore(String password, File keyStoreFile) async {
@@ -85,7 +169,8 @@ class KeyStoreManager implements WalletManager {
         file.metadata![walletTypeKey] != null &&
         file.metadata![walletTypeKey] != keyStoreWalletType) {
       throw WalletException(
-          'Wallet type (${file.metadata![walletTypeKey]}) is not supported');
+        'Wallet type (${file.metadata![walletTypeKey]}) is not supported',
+      );
     }
     var seed = await file.decrypt(password);
     return KeyStore.fromEntropy(HEX.encode(seed));
@@ -121,7 +206,10 @@ class KeyStoreManager implements WalletManager {
   }
 
   Future<KeyStoreDefinition> createFromMnemonic(
-      String mnemonic, String passphrase, String? name) async {
+    String mnemonic,
+    String passphrase,
+    String? name,
+  ) async {
     var store = KeyStore.fromMnemonic(mnemonic);
     return await saveKeyStore(store, passphrase, name: name);
   }
@@ -130,18 +218,24 @@ class KeyStoreManager implements WalletManager {
     return listAllKeyStores();
   }
 
-  Future<Wallet> getWallet(WalletDefinition walletDefinition,
-      [WalletOptions? walletOptions]) async {
+  Future<Wallet> getWallet(
+    WalletDefinition walletDefinition, [
+    WalletOptions? walletOptions,
+  ]) async {
     if (!(walletDefinition is KeyStoreDefinition)) {
       throw Exception(
-          "Unsupported wallet definition ${walletDefinition.runtimeType}.");
+        "Unsupported wallet definition ${walletDefinition.runtimeType}.",
+      );
     }
     if (!(walletOptions is KeyStoreOptions)) {
       throw Exception(
-          "Unsupported wallet options ${walletOptions.runtimeType}.");
+        "Unsupported wallet options ${walletOptions.runtimeType}.",
+      );
     }
     return await readKeyStore(
-        walletOptions.decryptionPassword, walletDefinition.file);
+      walletOptions.decryptionPassword,
+      walletDefinition.file,
+    );
   }
 
   Future<bool> supportsWallet(WalletDefinition walletDefinition) async {

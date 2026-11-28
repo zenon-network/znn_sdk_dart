@@ -1,16 +1,35 @@
 # PoW package
 
-PoW package implements FFI wrappers for native C code in order to improve performance.
+This module provides `dart:ffi` wrappers for the native PoW links library from
+[`zenon-network/znn-pow-links-cpp`](https://github.com/zenon-network/znn-pow-links-cpp).
 
-These wrappers export 2 calls:
+These wrappers export 2 primary calls:
 
-- `generatePoW(hash, difficulty)` selects random `nonce` until it finds one which satisfies the `difficulty`
-  parameter.
-- `benchmarkPoW(difficulty)` tries `nonce` in increasing order, in a deterministic way, so it can be used to benchmark
-  PoW generation on various systems.
+- `generatePoW(hash, difficulty)` runs in a background `Isolate` and selects a
+  random `nonce` until it finds one satisfying `difficulty`.
+- `benchmarkPoW(difficulty)` searches nonces deterministically from zero to
+  benchmark PoW performance across platforms.
 
-At the moment ZNN Dart SDK only supports statically built libraries which are provided with this SDK in the `blobs/`
-subfolder.
+## Library resolution
 
-In the future we plan to open-source the codebase & documentation for these libraries so that developers and users alike
-can build these libraries, without the need to trust the provided libraries.
+- **Android:** Loads `libpow_links.so` directly via
+  `DynamicLibrary.open('libpow_links.so')` (resolved by Android's dynamic linker
+  from `jniLibs/<abi>/`; Android 15+ requires 16 KB ELF page alignment).
+- **iOS:** Probes `DynamicLibrary.open('pow_links.framework/pow_links')`, then
+  `DynamicLibrary.process()`, then `DynamicLibrary.executable()` until both
+  `generatePoW` and `benchmark` are resolved (supporting both dynamic
+  `.xcframework` embedding and static linking).
+- **Desktop (macOS, Linux, Windows):** Searches local application/bundle paths
+  (working directory, executable directory, `<exeDir>/lib`, macOS `Resources`,
+  and SDK `blobs/`) before falling back to a guarded pub-cache scan
+  (`libpow_links.dylib` on macOS, `libpow_links.so` on Linux,
+  `libpow_links.dll` on Windows).
+- **Custom override:** Call `configurePoWLibraryLoader(loader, libraryPath: ...)`
+  to override library loading and reset cached FFI bindings. Because
+  `generatePoW` spawns a worker `Isolate`, pass either a sendable `loader`
+  closure or an explicit `libraryPath`.
+
+Prebuilt desktop binaries are bundled under `blobs/`. For mobile (16 KB-aligned
+Android `.so` files and iOS `.xcframework`), obtain release artifacts or build
+from source at
+[`zenon-network/znn-pow-links-cpp`](https://github.com/zenon-network/znn-pow-links-cpp).

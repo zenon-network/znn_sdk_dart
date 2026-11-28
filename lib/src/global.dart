@@ -13,26 +13,35 @@ class ZnnPaths {
   Directory wallet;
   Directory cache;
 
-  ZnnPaths({
-    required this.main,
-    required this.wallet,
-    required this.cache,
-  });
+  ZnnPaths({required this.main, required this.wallet, required this.cache});
 }
 
 ZnnPaths? _znnPaths;
+Directory? _mainOverride;
+Directory? _walletOverride;
+Directory? _cacheOverride;
 String Function() _operatingSystemProvider = () => Platform.operatingSystem;
 Map<String, String> Function() _environmentProvider =
     () => Platform.environment;
 
 /// Configures the SDK's active [ZnnPaths] explicitly.
 ///
+/// Copies [paths] and clears any individual directory overrides so subsequent
+/// mutations to the caller's [ZnnPaths] instance do not alias SDK state.
+///
 /// Mobile platforms (Android and iOS) must call this before accessing
 /// [znnDefaultPaths], [znnDefaultDirectory], [znnDefaultWalletDirectory],
 /// [znnDefaultCacheDirectory], [ensureDirectoriesExist], or
 /// `Zenon().keyStoreManager`.
 void configureZnnPaths(ZnnPaths paths) {
-  _znnPaths = paths;
+  _znnPaths = ZnnPaths(
+    main: paths.main,
+    wallet: paths.wallet,
+    cache: paths.cache,
+  );
+  _mainOverride = null;
+  _walletOverride = null;
+  _cacheOverride = null;
 }
 
 /// Resets cached SDK paths and optionally overrides the platform/environment
@@ -45,12 +54,15 @@ void resetZnnPathsForTesting({
   Map<String, String>? environment,
 }) {
   _znnPaths = null;
-  _operatingSystemProvider = operatingSystem != null
-      ? () => operatingSystem
-      : () => Platform.operatingSystem;
-  _environmentProvider = environment != null
-      ? () => environment
-      : () => Platform.environment;
+  _mainOverride = null;
+  _walletOverride = null;
+  _cacheOverride = null;
+  _operatingSystemProvider =
+      operatingSystem != null
+          ? () => operatingSystem
+          : () => Platform.operatingSystem;
+  _environmentProvider =
+      environment != null ? () => environment : () => Platform.environment;
 }
 
 ZnnPaths _getDefaultPaths() {
@@ -110,28 +122,73 @@ ZnnPaths _getDefaultPaths() {
   );
 }
 
-ZnnPaths get znnDefaultPaths => _znnPaths ??= _getDefaultPaths();
+ZnnPaths get znnDefaultPaths {
+  final configured = _znnPaths;
+  if (configured != null) {
+    return configured;
+  }
+
+  if (_mainOverride != null &&
+      _walletOverride != null &&
+      _cacheOverride != null) {
+    _znnPaths = ZnnPaths(
+      main: _mainOverride!,
+      wallet: _walletOverride!,
+      cache: _cacheOverride!,
+    );
+    _mainOverride = null;
+    _walletOverride = null;
+    _cacheOverride = null;
+    return _znnPaths!;
+  }
+
+  final defaults = _getDefaultPaths();
+  _znnPaths = ZnnPaths(
+    main: _mainOverride ?? defaults.main,
+    wallet: _walletOverride ?? defaults.wallet,
+    cache: _cacheOverride ?? defaults.cache,
+  );
+  _mainOverride = null;
+  _walletOverride = null;
+  _cacheOverride = null;
+  return _znnPaths!;
+}
 
 set znnDefaultPaths(ZnnPaths paths) {
   configureZnnPaths(paths);
 }
 
-Directory get znnDefaultDirectory => znnDefaultPaths.main;
+Directory get znnDefaultDirectory =>
+    _znnPaths?.main ?? _mainOverride ?? znnDefaultPaths.main;
 
 set znnDefaultDirectory(Directory directory) {
-  znnDefaultPaths.main = directory;
+  if (_znnPaths != null) {
+    _znnPaths!.main = directory;
+  } else {
+    _mainOverride = directory;
+  }
 }
 
-Directory get znnDefaultWalletDirectory => znnDefaultPaths.wallet;
+Directory get znnDefaultWalletDirectory =>
+    _znnPaths?.wallet ?? _walletOverride ?? znnDefaultPaths.wallet;
 
 set znnDefaultWalletDirectory(Directory directory) {
-  znnDefaultPaths.wallet = directory;
+  if (_znnPaths != null) {
+    _znnPaths!.wallet = directory;
+  } else {
+    _walletOverride = directory;
+  }
 }
 
-Directory get znnDefaultCacheDirectory => znnDefaultPaths.cache;
+Directory get znnDefaultCacheDirectory =>
+    _znnPaths?.cache ?? _cacheOverride ?? znnDefaultPaths.cache;
 
 set znnDefaultCacheDirectory(Directory directory) {
-  znnDefaultPaths.cache = directory;
+  if (_znnPaths != null) {
+    _znnPaths!.cache = directory;
+  } else {
+    _cacheOverride = directory;
+  }
 }
 
 void ensureDirectoriesExist() {

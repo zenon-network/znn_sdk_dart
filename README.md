@@ -31,35 +31,41 @@ dependencies:
 
 ### 1. Configure Storage Paths
 
-Desktop platforms lazily resolve default paths (`~/.znn` on Linux, `~/Library/znn` on macOS, `%AppData%/znn` on Windows). On Android and iOS, accessing default paths or `Zenon().keyStoreManager` before configuring throws a `StateError`. Call `configureZnnPaths(...)` during app startup (for example, using directories resolved via `path_provider` in a Flutter app):
+Desktop platforms lazily resolve default paths (`~/.znn` on Linux, `~/Library/znn` on macOS, `%AppData%/znn` on Windows). On Android and iOS, accessing default paths or `Zenon().keyStoreManager` before configuring throws a `StateError`. Call `configureZnnPaths(...)` during app startup using a persistent app support directory (for example, `getApplicationSupportDirectory()` from `path_provider` in a Flutter app):
 
 ```dart
 import 'dart:io';
 import 'package:path/path.dart' as path;
 import 'package:znn_sdk_dart/znn_sdk_dart.dart';
 
-void initMobilePaths(Directory appSupportDir, Directory appCacheDir) {
+void initMobilePaths(Directory appSupportDir) {
   final mainDir = Directory(path.join(appSupportDir.path, 'znn'));
   configureZnnPaths(
     ZnnPaths(
       main: mainDir,
       wallet: Directory(path.join(mainDir.path, 'wallet')),
-      cache: Directory(path.join(appCacheDir.path, 'syrius')),
+      cache: Directory(path.join(mainDir.path, 'syrius')),
     ),
   );
   ensureDirectoriesExist();
 }
 ```
 
+> Warning: Place `cache` under a persistent directory such as `getApplicationSupportDirectory()`, **not** an OS temporary or cache directory (`getTemporaryDirectory()` / `getApplicationCacheDirectory()`). Wallets such as Syrius store durable Hive/SQLite databases under `znnDefaultCacheDirectory` that the OS may evict under storage pressure.
+
 `Zenon().keyStoreManager` resolves lazily from `znnDefaultWalletDirectory` and automatically stays in sync when `configureZnnPaths(...)` is called (while preserving explicit custom `WalletManager` overrides).
 
 ### 2. Native Libraries (PoW & Argon2)
 
-- **Android:** Package ABI-matched `libpow_links.so` and `libargon2_ffi.so` under `android/app/src/main/jniLibs/<abi>/` (e.g. `arm64-v8a`, `x86_64`). The SDK opens `libpow_links.so` and `libargon2_ffi.so` directly via Android's dynamic linker. For Android 15+ and Google Play compliance, native `.so` binaries must be built with **16 KB ELF page alignment** (NDK r27+ / `-Wl,-z,max-page-size=16384`).
+Obtain 16 KB ELF page-aligned Android `.so` binaries and fat-simulator iOS `.xcframework` bundles from the upstream [`zenon-network/znn-pow-links-cpp`](https://github.com/zenon-network/znn-pow-links-cpp) and [`zenon-network/argon2_ffi`](https://github.com/zenon-network/argon2_ffi) releases (the binaries committed under `lib/src/{pow,argon2}/blobs/` are for desktop platforms plus legacy 4 KB-aligned Android `arm64-v8a` only).
+
+- **Android:** Package ABI-matched `libpow_links.so` and `libargon2_ffi.so` under `android/app/src/main/jniLibs/<abi>/` (e.g. `arm64-v8a`, `x86_64`, `armeabi-v7a`). The SDK opens `libpow_links.so` and `libargon2_ffi.so` directly via Android's dynamic linker. For Android 15+ and Google Play compliance, native `.so` binaries must be built with **16 KB ELF page alignment** (NDK r27+ / `-Wl,-z,max-page-size=16384`).
 - **iOS:** Embed dynamic frameworks (`pow_links.xcframework` / `argon2_ffi.xcframework`) or link the libraries statically into the app binary. On iOS, the SDK resolves symbols in order: embedded framework (`pow_links.framework/pow_links` or `argon2_ffi.framework/argon2_ffi`), then `DynamicLibrary.process()`, then `DynamicLibrary.executable()`.
-- **Custom Loaders:** If your app bundles native libraries at custom locations or via custom loading hooks, override resolution with:
-  - `configurePoWLibraryLoader(PowLibraryLoader? loader, {String? libraryPath})` — pass `libraryPath` as well if `generatePoW(...)` needs a non-default path inside its worker isolate; pass `null` to restore default platform resolution.
-  - `configureArgon2LibraryLoader(Argon2LibraryLoader? loader)` — pass `null` to restore default platform resolution.
+- **Argon2 return type:** `initArgon2()` returns `Argon2` (from `argon2_ffi_base`) backed by the SDK's direct FFI loader rather than `Argon2FfiFlutter`, avoiding `argon2_ffi_base`'s iOS `DynamicLibrary.executable()`-only limitation while remaining compatible with `EncryptedFile` and `Argon2.argon2(...)` callers.
+- **Custom Loaders & Isolates:** If your app loads native libraries from custom locations or hooks, configure:
+  - `configurePoWLibraryLoader(PowLibraryLoader? loader, {String? libraryPath})`
+  - `configureArgon2LibraryLoader(Argon2LibraryLoader? loader, {String? libraryPath})`
+  - **Isolate caveat:** Spawned worker isolates (`generatePoW(...)` and `KeyStoreManager.saveKeyStore(...)`) do not inherit top-level main-isolate state. Pass `libraryPath` whenever worker isolates must load from a non-default path (`generatePoW(...)` also forwards sendable `loader` functions when `libraryPath` is omitted, and throws a `StateError` for non-sendable closures; `KeyStoreManager.saveKeyStore(...)` forwards `libraryPath`). Pass `null` for both arguments to restore default platform resolution.
 
 ## Contributing
 

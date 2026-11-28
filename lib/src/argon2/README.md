@@ -1,11 +1,23 @@
 # Argon2 package
 
-Argon2 package implements FFI wrappers for native C code in order to improve performance.
+This module provides a direct `dart:ffi` loader and `Argon2` implementation
+(compatible with `package:argon2_ffi_base`) backed by the native
+`hp_argon2_hash` symbol from [`zenon-network/argon2_ffi`](https://github.com/zenon-network/argon2_ffi).
 
-These wrappers are used by dart's `package:argon2_ffi_base` package.
+## Library resolution
 
-At the moment ZNN Dart SDK only supports statically built libraries which are provided with this SDK in the `blobs/`
-subfolder.
+- **Android:** Loads `libargon2_ffi.so` directly via `DynamicLibrary.open('libargon2_ffi.so')`
+  (resolved by Android's dynamic linker from `jniLibs/<abi>/`; Android 15+ requires 16 KB ELF page alignment).
+- **iOS:** Probes `DynamicLibrary.open('argon2_ffi.framework/argon2_ffi')`, then
+  `DynamicLibrary.process()`, then `DynamicLibrary.executable()` until `hp_argon2_hash` is resolved
+  (supporting both dynamic `.xcframework` embedding and static linking).
+- **Desktop (macOS, Linux, Windows):** Searches local application/bundle paths and SDK `blobs/`
+  before falling back to a guarded pub-cache scan (`libargon2_ffi.dylib` on macOS,
+  `libargon2_ffi_plugin.so` / `libargon2_ffi.so` on Linux, `argon2_ffi_plugin.dll` on Windows).
+- **Custom override:** Call `configureArgon2LibraryLoader(loader, libraryPath: ...)` to override
+  library loading (pass `libraryPath` when spawned isolates such as `KeyStoreManager.saveKeyStore`
+  need to load from a non-default path).
 
-In the future we plan to open-source the codebase & documentation for these libraries so that developers and users alike
-can build these libraries, without the need to trust the provided libraries.
+Prebuilt desktop binaries are bundled under `blobs/`. For mobile (16 KB-aligned Android `.so`
+files and iOS `.xcframework`), obtain release artifacts or build from source at
+[`zenon-network/argon2_ffi`](https://github.com/zenon-network/argon2_ffi).

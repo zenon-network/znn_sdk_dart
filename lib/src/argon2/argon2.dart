@@ -12,53 +12,100 @@ const _argon2SymbolName = 'hp_argon2_hash';
 const _androidLibraryName = 'libargon2_ffi.so';
 const _iosFrameworkPath = 'argon2_ffi.framework/argon2_ffi';
 
-var invalidArgon2LibPathException =
-    ZnnSdkException('Library libargon2 could not be found');
+var invalidArgon2LibPathException = ZnnSdkException(
+  'Library libargon2 could not be found',
+);
 
 typedef Argon2LibraryLoader = DynamicLibrary Function();
 
-typedef _Argon2HashNative = Pointer<Utf8> Function(
-  Pointer<Uint8> key,
-  Uint32 keyLen,
-  Pointer<Uint8> salt,
-  Uint32 saltLen,
-  Uint32 mCost,
-  Uint32 tCost,
-  Uint32 parallelism,
-  IntPtr hashLen,
-  Uint8 type,
-  Uint32 version,
-);
+typedef _Argon2HashNative =
+    Pointer<Utf8> Function(
+      Pointer<Uint8> key,
+      Uint32 keyLen,
+      Pointer<Uint8> salt,
+      Uint32 saltLen,
+      Uint32 mCost,
+      Uint32 tCost,
+      Uint32 parallelism,
+      IntPtr hashLen,
+      Uint8 type,
+      Uint32 version,
+    );
 
-typedef _Argon2Hash = Pointer<Utf8> Function(
-  Pointer<Uint8> key,
-  int keyLen,
-  Pointer<Uint8> salt,
-  int saltLen,
-  int mCost,
-  int tCost,
-  int parallelism,
-  int hashLen,
-  int type,
-  int version,
-);
+typedef _Argon2Hash =
+    Pointer<Utf8> Function(
+      Pointer<Uint8> key,
+      int keyLen,
+      Pointer<Uint8> salt,
+      int saltLen,
+      int mCost,
+      int tCost,
+      int parallelism,
+      int hashLen,
+      int type,
+      int version,
+    );
 
 Argon2LibraryLoader? _customArgon2LibraryLoader;
+String? _customArgon2LibraryPath;
+String? _resolvedDesktopArgon2LibraryPath;
+Argon2? _cachedArgon2;
 
-/// Configures an optional custom loader for the native Argon2 library.
+/// Returns the currently configured or desktop-resolved native Argon2 library
+/// path, if any, so spawned isolates (such as `KeyStoreManager.saveKeyStore`)
+/// can load from the same file path.
+String? get configuredArgon2LibraryPath =>
+    _customArgon2LibraryPath ?? _resolvedDesktopArgon2LibraryPath;
+
+/// Configures an optional custom [loader] and/or explicit [libraryPath] for
+/// loading the native Argon2 library, and clears any cached [Argon2] instance.
 ///
-/// Pass `null` to restore default platform library resolution.
-void configureArgon2LibraryLoader(Argon2LibraryLoader? loader) {
+/// Pass `null` for both [loader] and [libraryPath] to restore default platform
+/// library resolution.
+///
+/// Note: spawned isolates (such as `KeyStoreManager.saveKeyStore`) cannot
+/// inherit top-level closures like [loader]. Provide [libraryPath] when worker
+/// isolates must load from a non-default path.
+void configureArgon2LibraryLoader(
+  Argon2LibraryLoader? loader, {
+  String? libraryPath,
+}) {
   _customArgon2LibraryLoader = loader;
+  _customArgon2LibraryPath = libraryPath;
+  _resolvedDesktopArgon2LibraryPath = null;
+  _cachedArgon2 = null;
 }
 
 Argon2 initArgon2() {
+  final cached = _cachedArgon2;
+  if (cached != null) {
+    return cached;
+  }
+
   final customLoader = _customArgon2LibraryLoader;
   if (customLoader != null) {
     final library = customLoader();
-    return _FfiArgon2(_lookupArgon2Hash(library));
+    final argon2 = _FfiArgon2(_lookupArgon2Hash(library));
+    _cachedArgon2 = argon2;
+    return argon2;
   }
 
+  final customPath = _customArgon2LibraryPath;
+  if (customPath != null) {
+    final DynamicLibrary library;
+    try {
+      library = DynamicLibrary.open(customPath);
+    } catch (e) {
+      throw ZnnSdkException(
+        'Library libargon2 could not be opened from $customPath: $e',
+      );
+    }
+    final argon2 = _FfiArgon2(_lookupArgon2Hash(library));
+    _cachedArgon2 = argon2;
+    return argon2;
+  }
+
+  String? resolvedDesktopPath;
   final hashFn = _resolveArgon2Symbol<DynamicLibrary, _Argon2Hash>(
     operatingSystem: Platform.operatingSystem,
     openLibrary: DynamicLibrary.open,
@@ -70,8 +117,14 @@ Argon2 initArgon2() {
     pubCachePathProvider: getPubCachePath,
     fileExists: (candidate) => File(candidate).existsSync(),
     findPubCacheLibDirs: _findPubCacheArgon2LibDirs,
+    onDesktopPathResolved: (resolvedPath) {
+      resolvedDesktopPath = resolvedPath;
+    },
   );
-  return _FfiArgon2(hashFn);
+  _resolvedDesktopArgon2LibraryPath = resolvedDesktopPath;
+  final argon2 = _FfiArgon2(hashFn);
+  _cachedArgon2 = argon2;
+  return argon2;
 }
 
 /// Resolves the native Argon2 symbol using injectable platform and loader
@@ -87,6 +140,7 @@ S resolveArgon2SymbolForTesting<L, S>({
   String? Function()? pubCachePathProvider,
   bool Function(String path)? fileExists,
   Iterable<String> Function(String pubCachePath)? findPubCacheLibDirs,
+  void Function(String resolvedPath)? onDesktopPathResolved,
 }) {
   return _resolveArgon2Symbol<L, S>(
     operatingSystem: operatingSystem,
@@ -100,6 +154,7 @@ S resolveArgon2SymbolForTesting<L, S>({
     pubCachePathProvider: pubCachePathProvider ?? getPubCachePath,
     fileExists: fileExists ?? (candidate) => File(candidate).existsSync(),
     findPubCacheLibDirs: findPubCacheLibDirs ?? _findPubCacheArgon2LibDirs,
+    onDesktopPathResolved: onDesktopPathResolved,
   );
 }
 
@@ -120,26 +175,28 @@ S _resolveArgon2Symbol<L, S>({
   required String? Function() pubCachePathProvider,
   required bool Function(String path) fileExists,
   required Iterable<String> Function(String pubCachePath) findPubCacheLibDirs,
+  void Function(String resolvedPath)? onDesktopPathResolved,
 }) {
   if (operatingSystem == 'android') {
     logger.info('Loading $_androidLibraryName on Android');
-    return lookupSymbol(openLibrary(_androidLibraryName));
+    try {
+      return lookupSymbol(openLibrary(_androidLibraryName));
+    } on ZnnSdkException {
+      rethrow;
+    } catch (e) {
+      throw ZnnSdkException(
+        'Library libargon2 could not be loaded on Android '
+        '(attempted $_androidLibraryName): $e',
+      );
+    }
   }
 
   if (operatingSystem == 'ios') {
+    final attempts = <String>[];
     final candidates = <({String label, L Function() load})>[
-      (
-        label: _iosFrameworkPath,
-        load: () => openLibrary(_iosFrameworkPath),
-      ),
-      (
-        label: 'DynamicLibrary.process()',
-        load: openProcess,
-      ),
-      (
-        label: 'DynamicLibrary.executable()',
-        load: openExecutable,
-      ),
+      (label: _iosFrameworkPath, load: () => openLibrary(_iosFrameworkPath)),
+      (label: 'DynamicLibrary.process()', load: openProcess),
+      (label: 'DynamicLibrary.executable()', load: openExecutable),
     ];
 
     for (final candidate in candidates) {
@@ -148,35 +205,38 @@ S _resolveArgon2Symbol<L, S>({
         final symbol = lookupSymbol(library);
         logger.info('Loaded $_argon2SymbolName on iOS via ${candidate.label}');
         return symbol;
-      } on ArgumentError catch (e) {
+      } catch (e) {
         logger.fine(
-            'Unable to load $_argon2SymbolName on iOS via ${candidate.label}: $e');
+          'Unable to load $_argon2SymbolName on iOS via ${candidate.label}: $e',
+        );
+        attempts.add('${candidate.label}: $e');
       }
     }
 
-    throw invalidArgon2LibPathException;
+    throw ZnnSdkException(
+      'Library libargon2 could not be found on iOS '
+      '(attempted: ${attempts.join('; ')})',
+    );
   }
 
   final libraryNames = _desktopLibraryNames(operatingSystem);
   if (libraryNames == null) {
     throw UnsupportedError(
-        'Unsupported operating system for Argon2: $operatingSystem');
+      'Unsupported operating system for Argon2: $operatingSystem',
+    );
   }
 
-  final candidatePath = _findDesktopLibraryPath(
+  return _loadDesktopLibrary<L, S>(
     libraryNames: libraryNames,
     currentDirectoryPath: currentDirectoryPath,
     resolvedExecutablePath: resolvedExecutablePath,
     pubCachePathProvider: pubCachePathProvider,
     fileExists: fileExists,
     findPubCacheLibDirs: findPubCacheLibDirs,
+    openLibrary: openLibrary,
+    lookupSymbol: lookupSymbol,
+    onDesktopPathResolved: onDesktopPathResolved,
   );
-  if (candidatePath == null) {
-    throw invalidArgon2LibPathException;
-  }
-
-  logger.info('Loading Argon2 library from path $candidatePath');
-  return lookupSymbol(openLibrary(candidatePath));
 }
 
 List<String>? _desktopLibraryNames(String operatingSystem) {
@@ -192,13 +252,16 @@ List<String>? _desktopLibraryNames(String operatingSystem) {
   }
 }
 
-String? _findDesktopLibraryPath({
+S _loadDesktopLibrary<L, S>({
   required List<String> libraryNames,
   required String currentDirectoryPath,
   required String resolvedExecutablePath,
   required String? Function() pubCachePathProvider,
   required bool Function(String path) fileExists,
   required Iterable<String> Function(String pubCachePath) findPubCacheLibDirs,
+  required L Function(String path) openLibrary,
+  required S Function(L library) lookupSymbol,
+  void Function(String resolvedPath)? onDesktopPathResolved,
 }) {
   final insideSdk = path.join('znn_sdk_dart', 'lib', 'src', 'argon2', 'blobs');
   final executableDir = path.dirname(resolvedExecutablePath);
@@ -214,10 +277,34 @@ String? _findDesktopLibraryPath({
     path.join(currentParentDir, insideSdk),
   };
 
-  final localMatch =
-      _firstExistingLibrary(localSearchDirs, libraryNames, fileExists);
-  if (localMatch != null) {
-    return localMatch;
+  final seenCandidates = <String>{};
+  final attempts = <String>[];
+
+  S? tryDirectories(Iterable<String> searchDirs) {
+    for (final dir in searchDirs) {
+      if (dir.isEmpty) continue;
+      for (final libraryName in libraryNames) {
+        final candidate = path.join(dir, libraryName);
+        if (!seenCandidates.add(candidate) || !fileExists(candidate)) {
+          continue;
+        }
+        try {
+          logger.info('Loading Argon2 library from path $candidate');
+          final symbol = lookupSymbol(openLibrary(candidate));
+          onDesktopPathResolved?.call(candidate);
+          return symbol;
+        } catch (e) {
+          logger.fine('Unable to load Argon2 library from $candidate: $e');
+          attempts.add('$candidate: $e');
+        }
+      }
+    }
+    return null;
+  }
+
+  final localResult = tryDirectories(localSearchDirs);
+  if (localResult != null) {
+    return localResult;
   }
 
   String? pubCachePath;
@@ -237,31 +324,20 @@ String? _findDesktopLibraryPath({
     } catch (e) {
       logger.fine('Unable to scan pub cache at $pubCachePath: $e');
     }
-    final pubCacheMatch =
-        _firstExistingLibrary(pubCacheDirs, libraryNames, fileExists);
-    if (pubCacheMatch != null) {
-      return pubCacheMatch;
+    final pubCacheResult = tryDirectories(pubCacheDirs);
+    if (pubCacheResult != null) {
+      return pubCacheResult;
     }
   }
 
-  return null;
-}
-
-String? _firstExistingLibrary(
-  Iterable<String> searchDirs,
-  List<String> libraryNames,
-  bool Function(String path) fileExists,
-) {
-  for (final dir in searchDirs) {
-    if (dir.isEmpty) continue;
-    for (final libraryName in libraryNames) {
-      final candidate = path.join(dir, libraryName);
-      if (fileExists(candidate)) {
-        return candidate;
-      }
-    }
+  if (attempts.isNotEmpty) {
+    throw ZnnSdkException(
+      'Library libargon2 could not be loaded '
+      '(attempted: ${attempts.join('; ')})',
+    );
   }
-  return null;
+
+  throw invalidArgon2LibPathException;
 }
 
 Iterable<String> _findPubCacheArgon2LibDirs(String pubCachePath) {
@@ -272,8 +348,10 @@ Iterable<String> _findPubCacheArgon2LibDirs(String pubCachePath) {
 
   final dirs = <String>{};
   try {
-    for (final entity
-        in pubCacheDir.listSync(recursive: true, followLinks: false)) {
+    for (final entity in pubCacheDir.listSync(
+      recursive: true,
+      followLinks: false,
+    )) {
       if (entity is! File) continue;
       final filePath = entity.absolute.path;
       final ext = path.extension(filePath);
@@ -286,6 +364,46 @@ Iterable<String> _findPubCacheArgon2LibDirs(String pubCachePath) {
     logger.fine('Failed to scan pub cache directory $pubCachePath: $e');
   }
   return dirs;
+}
+
+void _validateArgon2Arguments(Argon2Arguments args) {
+  if (args.salt.length < 8) {
+    throw ZnnSdkException(
+      'Invalid Argon2 salt length: expected at least 8 bytes, '
+      'got ${args.salt.length}',
+    );
+  }
+  if (args.parallelism < 1) {
+    throw ZnnSdkException(
+      'Invalid Argon2 parallelism: expected at least 1, '
+      'got ${args.parallelism}',
+    );
+  }
+  final minMemory = 8 * args.parallelism;
+  if (args.memory < minMemory) {
+    throw ZnnSdkException(
+      'Invalid Argon2 memory cost: expected at least $minMemory KiB '
+      'for parallelism ${args.parallelism}, got ${args.memory}',
+    );
+  }
+  if (args.iterations < 1) {
+    throw ZnnSdkException(
+      'Invalid Argon2 iterations: expected at least 1, '
+      'got ${args.iterations}',
+    );
+  }
+  if (args.length < 4) {
+    throw ZnnSdkException(
+      'Invalid Argon2 output length: expected at least 4 bytes, '
+      'got ${args.length}',
+    );
+  }
+  if (args.type != 0 && args.type != 1 && args.type != 2) {
+    throw ZnnSdkException(
+      'Invalid Argon2 type: expected 0 (Argon2d), 1 (Argon2i), '
+      'or 2 (Argon2id), got ${args.type}',
+    );
+  }
 }
 
 class _FfiArgon2 extends Argon2 {
@@ -301,6 +419,8 @@ class _FfiArgon2 extends Argon2 {
 
   @override
   Uint8List argon2(Argon2Arguments args) {
+    _validateArgon2Arguments(args);
+
     Pointer<Uint8>? keyPtr;
     Pointer<Uint8>? saltPtr;
     try {
@@ -320,9 +440,21 @@ class _FfiArgon2 extends Argon2 {
       );
       if (result == nullptr) {
         throw ZnnSdkException(
-            'Argon2 hashing failed: native library returned null');
+          'Argon2 hashing failed: native library returned null',
+        );
       }
-      return base64.decode(result.toDartString());
+      final resultLength = result.length;
+      try {
+        final resultString = result.toDartString(length: resultLength);
+        return base64.decode(resultString);
+      } finally {
+        if (resultLength > 0) {
+          result
+              .cast<Uint8>()
+              .asTypedList(resultLength)
+              .fillRange(0, resultLength, 0);
+        }
+      }
     } finally {
       if (keyPtr != null) {
         if (args.key.isNotEmpty) {

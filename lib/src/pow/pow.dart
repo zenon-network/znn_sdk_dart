@@ -8,21 +8,19 @@ import 'package:path/path.dart' as path;
 import 'package:znn_sdk_dart/src/global.dart';
 import 'package:znn_sdk_dart/src/model/primitives/hash.dart';
 
-enum PowStatus {
-  generating,
-  done,
-}
+enum PowStatus { generating, done }
 
-var invalidPowLinksLibPathException =
-    ZnnSdkException('Library libpow_links could not be found');
+var invalidPowLinksLibPathException = ZnnSdkException(
+  'Library libpow_links could not be found',
+);
 
 /// Callback that loads and returns the native `pow_links` [DynamicLibrary].
 typedef PowLibraryLoader = DynamicLibrary Function();
 
-typedef _GeneratePowFunc = Pointer<Utf8> Function(
-    Pointer<Utf8> data, Pointer<Utf8> difficulty);
-typedef _GeneratePoW = Pointer<Utf8> Function(
-    Pointer<Utf8> data, Pointer<Utf8> difficulty);
+typedef _GeneratePowFunc =
+    Pointer<Utf8> Function(Pointer<Utf8> data, Pointer<Utf8> difficulty);
+typedef _GeneratePoW =
+    Pointer<Utf8> Function(Pointer<Utf8> data, Pointer<Utf8> difficulty);
 typedef _BenchmarkPowFunc = Pointer<Utf8> Function(Pointer<Utf8> difficulty);
 typedef _BenchmarkPoW = Pointer<Utf8> Function(Pointer<Utf8> difficulty);
 
@@ -39,10 +37,13 @@ _BenchmarkPoW? _benchmarkFunction;
 /// platform resolution.
 ///
 /// Note on [generatePoW]: [generatePoW] executes inside a freshly spawned
-/// [Isolate], which does not inherit top-level closures like [loader] from the
-/// main isolate. If [generatePoW] must load from a non-default file path inside
-/// the worker isolate, provide [libraryPath] as well; otherwise the worker
-/// isolate falls back to default platform resolution.
+/// [Isolate]. When [libraryPath] is provided, the worker isolate opens that
+/// path directly. When only [loader] is provided, [generatePoW] forwards
+/// [loader] to the worker isolate; [loader] must therefore be sendable across
+/// isolates (for example, a top-level/static function or a closure capturing
+/// only sendable primitives/paths, not an already-opened [DynamicLibrary]).
+/// If a non-sendable [loader] is configured without [libraryPath], [generatePoW]
+/// fails with a descriptive [StateError].
 void configurePoWLibraryLoader(
   PowLibraryLoader? loader, {
   String? libraryPath,
@@ -61,10 +62,12 @@ bool _defaultHasRequiredSymbols(DynamicLibrary dylib) {
 
 void _bindPoWFunctions(DynamicLibrary dylib) {
   // Look up both native functions before mutating cached state.
-  final generatePoWPointer =
-      dylib.lookup<NativeFunction<_GeneratePowFunc>>('generatePoW');
-  final benchmarkPointer =
-      dylib.lookup<NativeFunction<_BenchmarkPowFunc>>('benchmark');
+  final generatePoWPointer = dylib.lookup<NativeFunction<_GeneratePowFunc>>(
+    'generatePoW',
+  );
+  final benchmarkPointer = dylib.lookup<NativeFunction<_BenchmarkPowFunc>>(
+    'benchmark',
+  );
 
   _generatePoWFunction = generatePoWPointer.asFunction<_GeneratePoW>();
   _benchmarkFunction = benchmarkPointer.asFunction<_BenchmarkPoW>();
@@ -107,7 +110,9 @@ List<String> _desktopSearchDirectories({
 
   addUnique(currentDirectoryPath);
   if (executablePathListParts.isNotEmpty) {
-    addUnique(path.joinAll(executablePathListParts));
+    final executableDir = path.joinAll(executablePathListParts);
+    addUnique(executableDir);
+    addUnique(path.join(executableDir, 'lib'));
     executablePathListParts.removeLast();
     if (executablePathListParts.isNotEmpty) {
       addUnique(path.join(path.joinAll(executablePathListParts), 'Resources'));
@@ -144,14 +149,12 @@ List<String> _defaultListPubCacheFiles(String dirPath) {
   }
 
   final files = <String>[];
-  for (final entity
-      in pubCacheDir.listSync(recursive: true, followLinks: false)) {
-    try {
-      if (entity.statSync().type == FileSystemEntityType.file) {
-        files.add(entity.absolute.path);
-      }
-    } on FileSystemException {
-      // Skip inaccessible entries or dangling symlinks.
+  for (final entity in pubCacheDir.listSync(
+    recursive: true,
+    followLinks: false,
+  )) {
+    if (entity is File) {
+      files.add(entity.absolute.path);
     }
   }
   return files;
@@ -257,9 +260,10 @@ DynamicLibrary _openDefaultPoWLibrary({
     );
   }
 
-  final libraryFileName = isMacOS
-      ? 'libpow_links.dylib'
-      : isWindows
+  final libraryFileName =
+      isMacOS
+          ? 'libpow_links.dylib'
+          : isWindows
           ? 'libpow_links.dll'
           : 'libpow_links.so';
 
@@ -392,12 +396,14 @@ class _GeneratePowFunctionArguments {
   final int? difficulty;
   final SendPort sendPort;
   final String? libraryPath;
+  final PowLibraryLoader? libraryLoader;
 
   _GeneratePowFunctionArguments(
     this.hash,
     this.difficulty,
     this.sendPort, {
     this.libraryPath,
+    this.libraryLoader,
   });
 }
 
@@ -405,6 +411,9 @@ void _generatePowFunction(_GeneratePowFunctionArguments args) {
   try {
     if (args.libraryPath != null) {
       _initializePoWLinksFromPath(args.libraryPath!);
+    } else if (args.libraryLoader != null) {
+      final dylib = args.libraryLoader!();
+      _bindPoWFunctions(dylib);
     } else {
       initializePoWLinks();
     }
@@ -414,8 +423,9 @@ void _generatePowFunction(_GeneratePowFunctionArguments args) {
     Pointer<Utf8>? difficultyPtr;
     try {
       dataPtr = args.hash.toString().toNativeUtf8(allocator: calloc);
-      difficultyPtr =
-          (args.difficulty ?? 0).toString().toNativeUtf8(allocator: calloc);
+      difficultyPtr = (args.difficulty ?? 0).toString().toNativeUtf8(
+        allocator: calloc,
+      );
       final ret = _generatePoWFunction!(dataPtr, difficultyPtr);
       if (ret == nullptr) {
         throw ZnnSdkException('Native generatePoW returned null pointer');
@@ -436,10 +446,7 @@ void _generatePowFunction(_GeneratePowFunctionArguments args) {
       args.sendPort.send(_PowIsolateFailure(error, stackString));
     } catch (_) {
       args.sendPort.send(
-        _PowIsolateFailure(
-          ZnnSdkException(error.toString()),
-          stackString,
-        ),
+        _PowIsolateFailure(ZnnSdkException(error.toString()), stackString),
       );
     }
   }
@@ -526,20 +533,34 @@ Future<String> generatePoW(Hash hash, int? difficulty) async {
   }
 
   final isolateLibraryPath = _powLibraryPath ?? _resolvedLibraryPath;
-  final ansHex = await _runPoWInIsolate<_GeneratePowFunctionArguments>(
-    _generatePowFunction,
-    (sendPort) => _GeneratePowFunctionArguments(
-      hash,
-      difficulty,
-      sendPort,
-      libraryPath: isolateLibraryPath,
-    ),
-  );
+  final isolateLibraryLoader =
+      isolateLibraryPath == null ? _powLibraryLoader : null;
+  try {
+    final ansHex = await _runPoWInIsolate<_GeneratePowFunctionArguments>(
+      _generatePowFunction,
+      (sendPort) => _GeneratePowFunctionArguments(
+        hash,
+        difficulty,
+        sendPort,
+        libraryPath: isolateLibraryPath,
+        libraryLoader: isolateLibraryLoader,
+      ),
+    );
 
-  logger.info(
-    'Generated nonce $ansHex for hash ${hash.toString()} with difficulty $difficulty',
-  );
-  return ansHex;
+    logger.info(
+      'Generated nonce $ansHex for hash ${hash.toString()} with difficulty $difficulty',
+    );
+    return ansHex;
+  } on ArgumentError catch (e) {
+    if (isolateLibraryLoader != null) {
+      throw StateError(
+        'Configured PowLibraryLoader cannot be sent to the PoW worker isolate '
+        '($e). Pass a sendable loader or provide libraryPath to '
+        'configurePoWLibraryLoader(loader, libraryPath: ...).',
+      );
+    }
+    rethrow;
+  }
 }
 
 // Generates a nonce for the empty hash. Does not use a random nonce.

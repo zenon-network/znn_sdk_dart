@@ -2,6 +2,7 @@ import 'dart:io';
 
 import 'package:path/path.dart' as path;
 import 'package:test/test.dart';
+import 'package:znn_sdk_dart/src/global.dart' show resetZnnPathsForTesting;
 import 'package:znn_sdk_dart/znn_sdk_dart.dart';
 
 class _FakeWalletManager implements WalletManager {
@@ -21,58 +22,58 @@ class _FakeWalletManager implements WalletManager {
 }
 
 void main() {
+  setUp(() {
+    resetZnnPathsForTesting();
+  });
+
   tearDown(() {
+    configureArgon2LibraryLoader(null);
     Zenon().resetKeyStoreManager();
     resetZnnPathsForTesting();
   });
 
   group('Zenon lazy initialization on mobile', () {
-    // Keep this first so Zenon._internal() runs under simulated Android before
-    // any desktop paths have been resolved.
-    test(
-      'Zenon() does not eagerly resolve paths on unconfigured Android',
-      () {
-        resetZnnPathsForTesting(
-          operatingSystem: 'android',
-          environment: const {},
-        );
+    test('Zenon() does not eagerly resolve paths on unconfigured Android', () {
+      resetZnnPathsForTesting(
+        operatingSystem: 'android',
+        environment: const {},
+      );
 
-        final zenon = Zenon();
-        expect(zenon, same(Zenon()));
+      final zenon = Zenon();
+      expect(zenon, same(Zenon()));
 
-        expect(
-          () => zenon.keyStoreManager,
-          throwsA(
-            isA<StateError>().having(
-              (e) => e.message,
-              'message',
-              allOf(contains('android'), contains('configureZnnPaths')),
-            ),
+      expect(
+        () => zenon.keyStoreManager,
+        throwsA(
+          isA<StateError>().having(
+            (e) => e.message,
+            'message',
+            allOf(contains('android'), contains('configureZnnPaths')),
           ),
-        );
+        ),
+      );
 
-        final tempDir = Directory.systemTemp.createTempSync('znn_mobile_');
-        addTearDown(() => tempDir.deleteSync(recursive: true));
+      final tempDir = Directory.systemTemp.createTempSync('znn_mobile_');
+      addTearDown(() => tempDir.deleteSync(recursive: true));
 
-        final walletDir = Directory(path.join(tempDir.path, 'wallet'));
-        configureZnnPaths(
-          ZnnPaths(
-            main: Directory(path.join(tempDir.path, 'main')),
-            wallet: walletDir,
-            cache: Directory(path.join(tempDir.path, 'cache')),
-          ),
-        );
+      final walletDir = Directory(path.join(tempDir.path, 'wallet'));
+      configureZnnPaths(
+        ZnnPaths(
+          main: Directory(path.join(tempDir.path, 'main')),
+          wallet: walletDir,
+          cache: Directory(path.join(tempDir.path, 'cache')),
+        ),
+      );
 
-        final manager = zenon.keyStoreManager;
-        expect(manager, isA<KeyStoreManager>());
-        expect((manager as KeyStoreManager).walletPath.path, walletDir.path);
-      },
-    );
+      final manager = zenon.keyStoreManager;
+      expect(manager, isA<KeyStoreManager>());
+      expect((manager as KeyStoreManager).walletPath.path, walletDir.path);
+    });
   });
 
   group('configureZnnPaths and ensureDirectoriesExist', () {
     test(
-      'configureZnnPaths overrides all four getters and ensureDirectoriesExist creates them',
+      'configureZnnPaths copies input, overrides all four getters, and ensureDirectoriesExist creates them',
       () {
         final tempDir = Directory.systemTemp.createTempSync('znn_paths_');
         addTearDown(() => tempDir.deleteSync(recursive: true));
@@ -90,7 +91,21 @@ void main() {
 
         configureZnnPaths(configured);
 
-        expect(znnDefaultPaths, same(configured));
+        expect(znnDefaultPaths, isNot(same(configured)));
+        expect(znnDefaultPaths.main.path, mainDir.path);
+        expect(znnDefaultPaths.wallet.path, walletDir.path);
+        expect(znnDefaultPaths.cache.path, cacheDir.path);
+        expect(znnDefaultDirectory.path, mainDir.path);
+        expect(znnDefaultWalletDirectory.path, walletDir.path);
+        expect(znnDefaultCacheDirectory.path, cacheDir.path);
+
+        // Mutating caller's ZnnPaths object must not alias internal SDK state.
+        configured.main = Directory(path.join(tempDir.path, 'mutated_main'));
+        configured.wallet = Directory(
+          path.join(tempDir.path, 'mutated_wallet'),
+        );
+        configured.cache = Directory(path.join(tempDir.path, 'mutated_cache'));
+
         expect(znnDefaultDirectory.path, mainDir.path);
         expect(znnDefaultWalletDirectory.path, walletDir.path);
         expect(znnDefaultCacheDirectory.path, cacheDir.path);
@@ -191,6 +206,76 @@ void main() {
         expect(znnDefaultPaths.cache.path, customCache.path);
       },
     );
+
+    for (final mobileOs in ['android', 'ios']) {
+      test(
+        'setting znnDefaultWalletDirectory on unconfigured $mobileOs works without configureZnnPaths',
+        () {
+          final tempDir = Directory.systemTemp.createTempSync(
+            'znn_setter_$mobileOs',
+          );
+          addTearDown(() => tempDir.deleteSync(recursive: true));
+
+          resetZnnPathsForTesting(
+            operatingSystem: mobileOs,
+            environment: const {},
+          );
+
+          final walletDir = Directory(path.join(tempDir.path, 'wallet'));
+          znnDefaultWalletDirectory = walletDir;
+
+          expect(znnDefaultWalletDirectory.path, walletDir.path);
+          final manager = Zenon().keyStoreManager;
+          expect(manager, isA<KeyStoreManager>());
+          expect((manager as KeyStoreManager).walletPath.path, walletDir.path);
+
+          // Unset fields still require explicit configuration.
+          expect(() => znnDefaultDirectory, throwsA(isA<StateError>()));
+          expect(() => znnDefaultCacheDirectory, throwsA(isA<StateError>()));
+          expect(() => znnDefaultPaths, throwsA(isA<StateError>()));
+
+          // Setting all three individually allows full ZnnPaths resolution.
+          final mainDir = Directory(path.join(tempDir.path, 'main'));
+          final cacheDir = Directory(path.join(tempDir.path, 'cache'));
+          znnDefaultDirectory = mainDir;
+          znnDefaultCacheDirectory = cacheDir;
+
+          expect(znnDefaultPaths.main.path, mainDir.path);
+          expect(znnDefaultPaths.wallet.path, walletDir.path);
+          expect(znnDefaultPaths.cache.path, cacheDir.path);
+
+          // Subsequent configureZnnPaths replaces any prior per-field overrides.
+          final replacementWallet = Directory(
+            path.join(tempDir.path, 'replacement_wallet'),
+          );
+          configureZnnPaths(
+            ZnnPaths(main: mainDir, wallet: replacementWallet, cache: cacheDir),
+          );
+          expect(znnDefaultWalletDirectory.path, replacementWallet.path);
+        },
+      );
+    }
+
+    test(
+      'setting znnDefaultWalletDirectory works on desktop without HOME/AppData',
+      () {
+        final tempDir = Directory.systemTemp.createTempSync('znn_no_home_');
+        addTearDown(() => tempDir.deleteSync(recursive: true));
+
+        resetZnnPathsForTesting(
+          operatingSystem: 'linux',
+          environment: const {},
+        );
+
+        final walletDir = Directory(path.join(tempDir.path, 'wallet'));
+        znnDefaultWalletDirectory = walletDir;
+        expect(znnDefaultWalletDirectory.path, walletDir.path);
+        expect(
+          (Zenon().keyStoreManager as KeyStoreManager).walletPath.path,
+          walletDir.path,
+        );
+      },
+    );
   });
 
   group('Platform default path resolution', () {
@@ -231,37 +316,40 @@ void main() {
       expect(znnDefaultCacheDirectory.path, path.join(expectedMain, 'syrius'));
     });
 
-    test('throws descriptive StateError when desktop HOME/AppData is unset', () {
-      resetZnnPathsForTesting(
-        operatingSystem: 'linux',
-        environment: const {},
-      );
-      expect(
-        () => znnDefaultPaths,
-        throwsA(
-          isA<StateError>().having(
-            (e) => e.message,
-            'message',
-            allOf(contains('HOME'), contains('configureZnnPaths')),
+    test(
+      'throws descriptive StateError when desktop HOME/AppData is unset',
+      () {
+        resetZnnPathsForTesting(
+          operatingSystem: 'linux',
+          environment: const {},
+        );
+        expect(
+          () => znnDefaultPaths,
+          throwsA(
+            isA<StateError>().having(
+              (e) => e.message,
+              'message',
+              allOf(contains('HOME'), contains('configureZnnPaths')),
+            ),
           ),
-        ),
-      );
+        );
 
-      resetZnnPathsForTesting(
-        operatingSystem: 'windows',
-        environment: const {},
-      );
-      expect(
-        () => znnDefaultDirectory,
-        throwsA(
-          isA<StateError>().having(
-            (e) => e.message,
-            'message',
-            allOf(contains('AppData'), contains('configureZnnPaths')),
+        resetZnnPathsForTesting(
+          operatingSystem: 'windows',
+          environment: const {},
+        );
+        expect(
+          () => znnDefaultDirectory,
+          throwsA(
+            isA<StateError>().having(
+              (e) => e.message,
+              'message',
+              allOf(contains('AppData'), contains('configureZnnPaths')),
+            ),
           ),
-        ),
-      );
-    });
+        );
+      },
+    );
 
     for (final mobileOs in ['android', 'ios']) {
       test(
@@ -294,11 +382,11 @@ void main() {
           final paths = ZnnPaths(
             main: Directory(path.join(tempDir.path, 'znn')),
             wallet: Directory(path.join(tempDir.path, 'znn', 'wallet')),
-            cache: Directory(path.join(tempDir.path, 'cache', 'syrius')),
+            cache: Directory(path.join(tempDir.path, 'znn', 'syrius')),
           );
           configureZnnPaths(paths);
 
-          expect(znnDefaultPaths, same(paths));
+          expect(znnDefaultPaths.main.path, paths.main.path);
           expect(znnDefaultDirectory.path, paths.main.path);
           expect(znnDefaultWalletDirectory.path, paths.wallet.path);
           expect(znnDefaultCacheDirectory.path, paths.cache.path);
@@ -322,26 +410,26 @@ void main() {
     });
 
     test('returns empty string safely when HOME is missing on desktop', () {
-      resetZnnPathsForTesting(
-        operatingSystem: 'linux',
-        environment: const {},
-      );
+      resetZnnPathsForTesting(operatingSystem: 'linux', environment: const {});
       final pubCachePath = getPubCachePath();
       expect(pubCachePath, isEmpty);
       expect(Directory(pubCachePath).existsSync(), isFalse);
     });
 
-    test('returns empty string safely on Android and iOS without PUB_CACHE', () {
-      for (final mobileOs in ['android', 'ios']) {
-        resetZnnPathsForTesting(
-          operatingSystem: mobileOs,
-          environment: const {'HOME': '/sandbox/home'},
-        );
-        final pubCachePath = getPubCachePath();
-        expect(pubCachePath, isEmpty);
-        expect(Directory(pubCachePath).existsSync(), isFalse);
-      }
-    });
+    test(
+      'returns empty string safely on Android and iOS without PUB_CACHE',
+      () {
+        for (final mobileOs in ['android', 'ios']) {
+          resetZnnPathsForTesting(
+            operatingSystem: mobileOs,
+            environment: const {'HOME': '/sandbox/home'},
+          );
+          final pubCachePath = getPubCachePath();
+          expect(pubCachePath, isEmpty);
+          expect(Directory(pubCachePath).existsSync(), isFalse);
+        }
+      },
+    );
 
     test('returns HOME/.pub-cache on macOS and Linux when HOME is set', () {
       resetZnnPathsForTesting(
@@ -354,47 +442,50 @@ void main() {
       );
     });
 
-    test('handles Windows APPDATA/LOCALAPPDATA safely including missing env', () {
-      final tempDir = Directory.systemTemp.createTempSync('znn_win_pub_');
-      addTearDown(() => tempDir.deleteSync(recursive: true));
+    test(
+      'handles Windows APPDATA/LOCALAPPDATA safely including missing env',
+      () {
+        final tempDir = Directory.systemTemp.createTempSync('znn_win_pub_');
+        addTearDown(() => tempDir.deleteSync(recursive: true));
 
-      final existingAppDataCache = Directory(
-        path.join(tempDir.path, 'Pub', 'Cache'),
-      )..createSync(recursive: true);
+        final existingAppDataCache = Directory(
+          path.join(tempDir.path, 'Pub', 'Cache'),
+        )..createSync(recursive: true);
 
-      resetZnnPathsForTesting(
-        operatingSystem: 'windows',
-        environment: {
-          'APPDATA': tempDir.path,
-          'LOCALAPPDATA': '/local/appdata',
-        },
-      );
-      expect(getPubCachePath(), existingAppDataCache.path);
+        resetZnnPathsForTesting(
+          operatingSystem: 'windows',
+          environment: {
+            'APPDATA': tempDir.path,
+            'LOCALAPPDATA': '/local/appdata',
+          },
+        );
+        expect(getPubCachePath(), existingAppDataCache.path);
 
-      resetZnnPathsForTesting(
-        operatingSystem: 'windows',
-        environment: {
-          'APPDATA': path.join(tempDir.path, 'missing'),
-          'LOCALAPPDATA': '/local/appdata',
-        },
-      );
-      expect(
-        getPubCachePath(),
-        Directory(path.join('/local/appdata', 'Pub', 'Cache')).path,
-      );
+        resetZnnPathsForTesting(
+          operatingSystem: 'windows',
+          environment: {
+            'APPDATA': path.join(tempDir.path, 'missing'),
+            'LOCALAPPDATA': '/local/appdata',
+          },
+        );
+        expect(
+          getPubCachePath(),
+          Directory(path.join('/local/appdata', 'Pub', 'Cache')).path,
+        );
 
-      resetZnnPathsForTesting(
-        operatingSystem: 'windows',
-        environment: const {},
-      );
-      expect(getPubCachePath(), isEmpty);
-      expect(Directory(getPubCachePath()).existsSync(), isFalse);
-    });
+        resetZnnPathsForTesting(
+          operatingSystem: 'windows',
+          environment: const {},
+        );
+        expect(getPubCachePath(), isEmpty);
+        expect(Directory(getPubCachePath()).existsSync(), isFalse);
+      },
+    );
   });
 
   group('Zenon().keyStoreManager', () {
     test(
-      'reflects configured walletPath, caches instance, and refreshes on path changes',
+      'reflects configured walletPath, caches across equal paths, and refreshes on path changes',
       () {
         final tempDir = Directory.systemTemp.createTempSync('znn_ksm_');
         addTearDown(() => tempDir.deleteSync(recursive: true));
@@ -416,6 +507,17 @@ void main() {
         expect(first, isA<KeyStoreManager>());
         expect(second, same(first));
         expect((first as KeyStoreManager).walletPath.path, walletA.path);
+
+        // Reconfiguring with a different Directory instance for the same path
+        // must not unnecessarily recreate the default KeyStoreManager.
+        configureZnnPaths(
+          ZnnPaths(
+            main: tempDir,
+            wallet: Directory(walletA.path),
+            cache: Directory(path.join(tempDir.path, 'cache')),
+          ),
+        );
+        expect(Zenon().keyStoreManager, same(first));
 
         configureZnnPaths(
           ZnnPaths(
@@ -445,10 +547,7 @@ void main() {
         final tempDir = Directory.systemTemp.createTempSync('znn_custom_wm_');
         addTearDown(() => tempDir.deleteSync(recursive: true));
 
-        resetZnnPathsForTesting(
-          operatingSystem: 'ios',
-          environment: const {},
-        );
+        resetZnnPathsForTesting(operatingSystem: 'ios', environment: const {});
 
         final customManager = _FakeWalletManager();
         Zenon().keyStoreManager = customManager;
@@ -473,6 +572,106 @@ void main() {
         final restored = Zenon().keyStoreManager;
         expect(restored, isA<KeyStoreManager>());
         expect((restored as KeyStoreManager).walletPath.path, walletDir.path);
+      },
+    );
+  });
+
+  group('KeyStoreManager.saveKeyStore isolate handling', () {
+    String? hostArgon2BlobPath() {
+      final blobsDir = path.join(
+        Directory.current.path,
+        'lib',
+        'src',
+        'argon2',
+        'blobs',
+      );
+      final fileName =
+          Platform.isMacOS
+              ? 'libargon2_ffi.dylib'
+              : Platform.isWindows
+              ? 'argon2_ffi_plugin.dll'
+              : Platform.isLinux
+              ? 'libargon2_ffi_plugin.so'
+              : null;
+      if (fileName == null) {
+        return null;
+      }
+      final candidate = path.join(blobsDir, fileName);
+      return File(candidate).existsSync() ? candidate : null;
+    }
+
+    test(
+      'rejects cleanly instead of hanging when Argon2 fails in worker isolate',
+      () async {
+        final tempDir = Directory.systemTemp.createTempSync('znn_save_fail_');
+        addTearDown(() => tempDir.deleteSync(recursive: true));
+
+        final missingLibPath = path.join(
+          tempDir.path,
+          'does_not_exist_argon2.so',
+        );
+        configureArgon2LibraryLoader(null, libraryPath: missingLibPath);
+
+        final store = await KeyStore.newRandom();
+        final manager = KeyStoreManager(walletPath: tempDir);
+
+        await expectLater(
+          manager
+              .saveKeyStore(store, 'test-password', name: 'broken-wallet')
+              .timeout(const Duration(seconds: 10)),
+          throwsA(isA<ZnnSdkException>()),
+        );
+        expect(
+          File(path.join(tempDir.path, 'broken-wallet')).existsSync(),
+          isFalse,
+        );
+      },
+    );
+
+    test(
+      'forwards configured Argon2 libraryPath to worker isolate and round-trips keystore',
+      () async {
+        final blobPath = hostArgon2BlobPath();
+        if (blobPath == null) {
+          return;
+        }
+
+        final tempDir = Directory.systemTemp.createTempSync('znn_save_ok_');
+        addTearDown(() => tempDir.deleteSync(recursive: true));
+
+        // On Windows, loading a copied DLL keeps an OS file lock for the
+        // lifetime of the process, so pass the existing blob path directly
+        // there while still copying to a non-default temp path on POSIX.
+        late final String configuredLibPath;
+        if (Platform.isWindows) {
+          configuredLibPath = blobPath;
+        } else {
+          final libTempDir = Directory.systemTemp.createTempSync(
+            'znn_argon2_lib_',
+          );
+          addTearDown(() => libTempDir.deleteSync(recursive: true));
+          configuredLibPath = path.join(
+            libTempDir.path,
+            path.basename(blobPath),
+          );
+          File(blobPath).copySync(configuredLibPath);
+        }
+
+        configureArgon2LibraryLoader(null, libraryPath: configuredLibPath);
+
+        final store = await KeyStore.newRandom();
+        final manager = KeyStoreManager(walletPath: tempDir);
+
+        final saved = await manager
+            .saveKeyStore(store, 'test-password', name: 'wallet-a')
+            .timeout(const Duration(seconds: 15));
+        expect(saved.file.existsSync(), isTrue);
+
+        final restored = await manager.readKeyStore(
+          'test-password',
+          saved.file,
+        );
+        expect(restored.entropy, store.entropy);
       },
     );
   });
