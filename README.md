@@ -57,7 +57,7 @@ void initMobilePaths(Directory appSupportDir) {
 
 ### 2. Native Libraries (PoW & Argon2)
 
-Obtain 16 KB ELF page-aligned Android `.so` binaries and fat-simulator iOS `.xcframework` bundles from the upstream [`zenon-network/znn-pow-links-cpp`](https://github.com/zenon-network/znn-pow-links-cpp) and [`zenon-network/argon2_ffi`](https://github.com/zenon-network/argon2_ffi) releases (the binaries committed under `lib/src/{pow,argon2}/blobs/` are for desktop platforms plus legacy 4 KB-aligned Android `arm64-v8a` only).
+Obtain 16 KB ELF page-aligned Android `.so` binaries (`arm64-v8a`, `x86_64`, `armeabi-v7a`) and fat-simulator iOS `.xcframework` bundles from updated [`zenon-network/znn-pow-links-cpp`](https://github.com/zenon-network/znn-pow-links-cpp) and [`zenon-network/argon2_ffi`](https://github.com/zenon-network/argon2_ffi) releases (`> v0.0.1-alpha`, rather than the legacy 2023 `v0.0.1-alpha` release; the binaries committed under `lib/src/{pow,argon2}/blobs/` are for desktop platforms plus legacy 4 KB-aligned Android `arm64-v8a` only).
 
 - **Android:** Package ABI-matched `libpow_links.so` and `libargon2_ffi.so` under `android/app/src/main/jniLibs/<abi>/` (e.g. `arm64-v8a`, `x86_64`, `armeabi-v7a`). The SDK opens `libpow_links.so` and `libargon2_ffi.so` directly via Android's dynamic linker. For Android 15+ and Google Play compliance, native `.so` binaries must be built with **16 KB ELF page alignment** (NDK r27+ / `-Wl,-z,max-page-size=16384`).
 - **iOS:** Embed dynamic frameworks (`pow_links.xcframework` / `argon2_ffi.xcframework`) or link the libraries statically into the app binary. On iOS, the SDK resolves symbols in order: embedded framework (`pow_links.framework/pow_links` or `argon2_ffi.framework/argon2_ffi`), then `DynamicLibrary.process()`, then `DynamicLibrary.executable()`.
@@ -65,7 +65,7 @@ Obtain 16 KB ELF page-aligned Android `.so` binaries and fat-simulator iOS `.xcf
 - **Custom Loaders & Isolates:** If your app loads native libraries from custom locations or hooks, configure:
   - `configurePoWLibraryLoader(PowLibraryLoader? loader, {String? libraryPath})`
   - `configureArgon2LibraryLoader(Argon2LibraryLoader? loader, {String? libraryPath})`
-  - **Isolate caveat:** Spawned worker isolates (`generatePoW(...)` and `KeyStoreManager.saveKeyStore(...)`) do not inherit top-level main-isolate state. Pass `libraryPath` whenever worker isolates must load from a non-default path (`generatePoW(...)` also forwards sendable `loader` functions when `libraryPath` is omitted, and throws a `StateError` for non-sendable closures; `KeyStoreManager.saveKeyStore(...)` forwards `libraryPath`). Pass `null` for both arguments to restore default platform resolution.
+  - **Isolate caveat:** Spawned worker isolates (`generatePoW(...)` and `KeyStoreManager.saveKeyStore(...)`) do not inherit top-level main-isolate state. Pass `libraryPath` whenever worker isolates must load from a non-default path; when `libraryPath` is omitted, both `generatePoW(...)` and `KeyStoreManager.saveKeyStore(...)` forward sendable `loader` functions (such as top-level or static functions) to the worker isolate and throw a descriptive `StateError` if a non-sendable closure is configured. Pass `null` for both arguments to restore default platform resolution.
 
 ## Contributing
 

@@ -9,7 +9,11 @@ import 'package:hex/hex.dart';
 import 'package:path/path.dart' as path;
 import 'package:test/test.dart';
 import 'package:znn_sdk_dart/src/argon2/argon2.dart'
-    show configuredArgon2LibraryPath, resolveArgon2SymbolForTesting;
+    show
+        configuredArgon2LibraryLoader,
+        configuredArgon2LibraryPath,
+        createArgon2ForTesting,
+        resolveArgon2SymbolForTesting;
 import 'package:znn_sdk_dart/znn_sdk_dart.dart';
 
 class _FakeLibrary {
@@ -167,7 +171,7 @@ void main() {
         lookupSymbol: (lib) {
           calls.add('lookup:${lib.name}');
           if (!lib.hasSymbol) {
-            throw ArgumentError('Symbol hp_argon2_hash not found');
+            throw ArgumentError('Symbol argon2id_hash_raw not found');
           }
           return 'symbol:${lib.name}';
         },
@@ -246,7 +250,7 @@ void main() {
           lookupSymbol: (lib) {
             calls.add('lookup:${lib.name}');
             if (!lib.hasSymbol) {
-              throw ArgumentError('Symbol hp_argon2_hash not found');
+              throw ArgumentError('Symbol argon2id_hash_raw not found');
             }
             return 'symbol:${lib.name}';
           },
@@ -522,15 +526,18 @@ void main() {
         '"timestamp":1795900210,"version":1}';
 
     test(
-      'configureArgon2LibraryLoader caches instance, injects custom loader, and resets cleanly',
+      'configureArgon2LibraryLoader caches instance, exposes loader, and resets cleanly',
       () {
         final blobPath = _resolveLocalDesktopBlobPath();
         var loaderCalls = 0;
 
-        configureArgon2LibraryLoader(() {
+        DynamicLibrary customLoader() {
           loaderCalls++;
           return DynamicLibrary.open(blobPath);
-        });
+        }
+
+        configureArgon2LibraryLoader(customLoader);
+        expect(configuredArgon2LibraryLoader, same(customLoader));
 
         final customArgon2 = initArgon2();
         final cachedArgon2 = initArgon2();
@@ -555,6 +562,7 @@ void main() {
 
         // Reset to default platform loader and verify custom loader is no longer used.
         configureArgon2LibraryLoader(null);
+        expect(configuredArgon2LibraryLoader, isNull);
         expect(configuredArgon2LibraryPath, isNull);
         final defaultArgon2 = initArgon2();
         expect(identical(customArgon2, defaultArgon2), isFalse);
@@ -612,52 +620,106 @@ void main() {
       },
     );
 
-    test('custom loader missing hp_argon2_hash throws ArgumentError', () {
-      final unrelatedLibPath = _resolveUnrelatedDesktopLibPath();
-      configureArgon2LibraryLoader(() => DynamicLibrary.open(unrelatedLibPath));
-      expect(initArgon2, throwsA(isA<ArgumentError>()));
-    });
+    test(
+      'missing required Argon2 symbols wrap in ZnnSdkException for custom loader and libraryPath',
+      () {
+        final unrelatedLibPath = _resolveUnrelatedDesktopLibPath();
 
-    test('validates Argon2 parameters before FFI call', () {
+        configureArgon2LibraryLoader(
+          () => DynamicLibrary.open(unrelatedLibPath),
+        );
+        expect(
+          initArgon2,
+          throwsA(
+            isA<ZnnSdkException>().having(
+              (e) => e.message,
+              'message',
+              contains('missing required symbols'),
+            ),
+          ),
+        );
+
+        configureArgon2LibraryLoader(null, libraryPath: unrelatedLibPath);
+        expect(
+          initArgon2,
+          throwsA(
+            isA<ZnnSdkException>().having(
+              (e) => e.message,
+              'message',
+              contains('missing required symbols'),
+            ),
+          ),
+        );
+      },
+    );
+
+    test('validates lower and upper Argon2 parameter bounds before FFI call', () {
       final argon2 = initArgon2();
       final key = Uint8List.fromList(utf8.encode(knownPassword));
       final validSalt = Uint8List.fromList(HEX.decode(knownSaltHex));
 
-      // Salt shorter than 8 bytes
+      // Lower-bound rejections
       expect(
         () => argon2.argon2(
           Argon2Arguments(key, Uint8List(7), 64 * 1024, 1, 32, 4, 2, 13),
         ),
         throwsA(isA<ZnnSdkException>()),
       );
-
-      // Parallelism < 1
       expect(
         () => argon2.argon2(
           Argon2Arguments(key, validSalt, 64 * 1024, 1, 32, 0, 2, 13),
         ),
         throwsA(isA<ZnnSdkException>()),
       );
-
-      // Memory < 8 * parallelism
       expect(
         () =>
             argon2.argon2(Argon2Arguments(key, validSalt, 31, 1, 32, 4, 2, 13)),
         throwsA(isA<ZnnSdkException>()),
       );
-
-      // Iterations < 1
       expect(
         () => argon2.argon2(
           Argon2Arguments(key, validSalt, 64 * 1024, 0, 32, 4, 2, 13),
         ),
         throwsA(isA<ZnnSdkException>()),
       );
-
-      // Output length < 4
       expect(
         () => argon2.argon2(
           Argon2Arguments(key, validSalt, 64 * 1024, 1, 3, 4, 2, 13),
+        ),
+        throwsA(isA<ZnnSdkException>()),
+      );
+
+      // Upper-bound rejections (prevent Uint32 truncation and > ARGON2_MAX_LANES)
+      expect(
+        () => argon2.argon2(
+          Argon2Arguments(
+            key,
+            validSalt,
+            8 * 0x1000000,
+            1,
+            32,
+            0x1000000,
+            2,
+            13,
+          ),
+        ),
+        throwsA(isA<ZnnSdkException>()),
+      );
+      expect(
+        () => argon2.argon2(
+          Argon2Arguments(key, validSalt, 0x100000000, 1, 32, 1, 2, 13),
+        ),
+        throwsA(isA<ZnnSdkException>()),
+      );
+      expect(
+        () => argon2.argon2(
+          Argon2Arguments(key, validSalt, 64 * 1024, 0x100000000, 32, 1, 2, 13),
+        ),
+        throwsA(isA<ZnnSdkException>()),
+      );
+      expect(
+        () => argon2.argon2(
+          Argon2Arguments(key, validSalt, 64 * 1024, 1, 0x100000000, 1, 2, 13),
         ),
         throwsA(isA<ZnnSdkException>()),
       );
@@ -681,6 +743,55 @@ void main() {
         );
       }
     });
+
+    test(
+      'throws ZnnSdkException on non-zero native return code instead of returning zero bytes',
+      () {
+        final key = Uint8List.fromList(utf8.encode(knownPassword));
+        final validSalt = Uint8List.fromList(HEX.decode(knownSaltHex));
+
+        final failingWithMessage = createArgon2ForTesting(
+          hashRaw:
+              (tCost, mCost, p, pwd, pwdLen, salt, saltLen, hash, hashLen) =>
+                  -22,
+          errorMessage:
+              (code) =>
+                  code == -22 ? 'Memory allocation error' : 'Unknown error',
+        );
+
+        expect(
+          () => failingWithMessage.argon2(
+            Argon2Arguments(key, validSalt, 64 * 1024, 1, 32, 4, 2, 13),
+          ),
+          throwsA(
+            isA<ZnnSdkException>().having(
+              (e) => e.message,
+              'message',
+              allOf(contains('-22'), contains('Memory allocation error')),
+            ),
+          ),
+        );
+
+        final failingWithoutMessage = createArgon2ForTesting(
+          hashRaw:
+              (tCost, mCost, p, pwd, pwdLen, salt, saltLen, hash, hashLen) =>
+                  -33,
+        );
+
+        expect(
+          () => failingWithoutMessage.argon2(
+            Argon2Arguments(key, validSalt, 64 * 1024, 1, 32, 4, 2, 13),
+          ),
+          throwsA(
+            isA<ZnnSdkException>().having(
+              (e) => e.message,
+              'message',
+              contains('-33'),
+            ),
+          ),
+        );
+      },
+    );
 
     test('initArgon2().argon2 matches Argon2FfiFlutter bit-for-bit', () async {
       final blobPath = _resolveLocalDesktopBlobPath();

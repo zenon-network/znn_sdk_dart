@@ -1,4 +1,3 @@
-import 'dart:convert';
 import 'dart:ffi';
 import 'dart:io';
 import 'dart:typed_data';
@@ -8,9 +7,14 @@ import 'package:ffi/ffi.dart';
 import 'package:path/path.dart' as path;
 import 'package:znn_sdk_dart/src/global.dart';
 
-const _argon2SymbolName = 'hp_argon2_hash';
+const _argon2dSymbolName = 'argon2d_hash_raw';
+const _argon2iSymbolName = 'argon2i_hash_raw';
+const _argon2idSymbolName = 'argon2id_hash_raw';
+const _argon2ErrorMessageSymbolName = 'argon2_error_message';
 const _androidLibraryName = 'libargon2_ffi.so';
 const _iosFrameworkPath = 'argon2_ffi.framework/argon2_ffi';
+const _argon2MaxLanes = 0xFFFFFF;
+const _argon2MaxUint32 = 0xFFFFFFFF;
 
 var invalidArgon2LibPathException = ZnnSdkException(
   'Library libargon2 could not be found',
@@ -18,38 +22,59 @@ var invalidArgon2LibPathException = ZnnSdkException(
 
 typedef Argon2LibraryLoader = DynamicLibrary Function();
 
-typedef _Argon2HashNative =
-    Pointer<Utf8> Function(
-      Pointer<Uint8> key,
-      Uint32 keyLen,
-      Pointer<Uint8> salt,
-      Uint32 saltLen,
-      Uint32 mCost,
+typedef _Argon2HashRawNative =
+    Int Function(
       Uint32 tCost,
+      Uint32 mCost,
       Uint32 parallelism,
-      IntPtr hashLen,
-      Uint8 type,
-      Uint32 version,
+      Pointer<Uint8> pwd,
+      Size pwdLen,
+      Pointer<Uint8> salt,
+      Size saltLen,
+      Pointer<Uint8> hash,
+      Size hashLen,
     );
 
-typedef _Argon2Hash =
-    Pointer<Utf8> Function(
-      Pointer<Uint8> key,
-      int keyLen,
+typedef _Argon2HashRaw =
+    int Function(
+      int tCost,
+      int mCost,
+      int parallelism,
+      Pointer<Uint8> pwd,
+      int pwdLen,
       Pointer<Uint8> salt,
       int saltLen,
-      int mCost,
-      int tCost,
-      int parallelism,
+      Pointer<Uint8> hash,
       int hashLen,
-      int type,
-      int version,
     );
+
+typedef _Argon2ErrorMessageNative = Pointer<Utf8> Function(Int errorCode);
+typedef _Argon2ErrorMessage = Pointer<Utf8> Function(int errorCode);
+
+class _Argon2Bindings {
+  const _Argon2Bindings({
+    required this.argon2dHashRaw,
+    required this.argon2iHashRaw,
+    required this.argon2idHashRaw,
+    this.formatErrorMessage,
+  });
+
+  final _Argon2HashRaw argon2dHashRaw;
+  final _Argon2HashRaw argon2iHashRaw;
+  final _Argon2HashRaw argon2idHashRaw;
+  final String? Function(int errorCode)? formatErrorMessage;
+}
 
 Argon2LibraryLoader? _customArgon2LibraryLoader;
 String? _customArgon2LibraryPath;
 String? _resolvedDesktopArgon2LibraryPath;
 Argon2? _cachedArgon2;
+
+/// Returns the currently configured custom [Argon2LibraryLoader], if any, so
+/// spawned isolates (such as `KeyStoreManager.saveKeyStore`) can forward
+/// sendable loaders when no explicit [configuredArgon2LibraryPath] is set.
+Argon2LibraryLoader? get configuredArgon2LibraryLoader =>
+    _customArgon2LibraryLoader;
 
 /// Returns the currently configured or desktop-resolved native Argon2 library
 /// path, if any, so spawned isolates (such as `KeyStoreManager.saveKeyStore`)
@@ -63,9 +88,9 @@ String? get configuredArgon2LibraryPath =>
 /// Pass `null` for both [loader] and [libraryPath] to restore default platform
 /// library resolution.
 ///
-/// Note: spawned isolates (such as `KeyStoreManager.saveKeyStore`) cannot
-/// inherit top-level closures like [loader]. Provide [libraryPath] when worker
-/// isolates must load from a non-default path.
+/// Note: spawned isolates (such as `KeyStoreManager.saveKeyStore`) can forward
+/// sendable [loader] callbacks or an explicit [libraryPath]. Provide
+/// [libraryPath] if [loader] captures non-sendable state.
 void configureArgon2LibraryLoader(
   Argon2LibraryLoader? loader, {
   String? libraryPath,
@@ -85,7 +110,7 @@ Argon2 initArgon2() {
   final customLoader = _customArgon2LibraryLoader;
   if (customLoader != null) {
     final library = customLoader();
-    final argon2 = _FfiArgon2(_lookupArgon2Hash(library));
+    final argon2 = _FfiArgon2(_lookupArgon2Bindings(library));
     _cachedArgon2 = argon2;
     return argon2;
   }
@@ -100,18 +125,18 @@ Argon2 initArgon2() {
         'Library libargon2 could not be opened from $customPath: $e',
       );
     }
-    final argon2 = _FfiArgon2(_lookupArgon2Hash(library));
+    final argon2 = _FfiArgon2(_lookupArgon2Bindings(library));
     _cachedArgon2 = argon2;
     return argon2;
   }
 
   String? resolvedDesktopPath;
-  final hashFn = _resolveArgon2Symbol<DynamicLibrary, _Argon2Hash>(
+  final bindings = _resolveArgon2Symbol<DynamicLibrary, _Argon2Bindings>(
     operatingSystem: Platform.operatingSystem,
     openLibrary: DynamicLibrary.open,
     openProcess: DynamicLibrary.process,
     openExecutable: DynamicLibrary.executable,
-    lookupSymbol: _lookupArgon2Hash,
+    lookupSymbol: _lookupArgon2Bindings,
     currentDirectoryPath: Directory.current.path,
     resolvedExecutablePath: Platform.resolvedExecutable,
     pubCachePathProvider: getPubCachePath,
@@ -122,12 +147,12 @@ Argon2 initArgon2() {
     },
   );
   _resolvedDesktopArgon2LibraryPath = resolvedDesktopPath;
-  final argon2 = _FfiArgon2(hashFn);
+  final argon2 = _FfiArgon2(bindings);
   _cachedArgon2 = argon2;
   return argon2;
 }
 
-/// Resolves the native Argon2 symbol using injectable platform and loader
+/// Resolves the native Argon2 bindings using injectable platform and loader
 /// callbacks. Intended for unit testing platform-specific resolution paths.
 S resolveArgon2SymbolForTesting<L, S>({
   required String operatingSystem,
@@ -158,10 +183,72 @@ S resolveArgon2SymbolForTesting<L, S>({
   );
 }
 
-_Argon2Hash _lookupArgon2Hash(DynamicLibrary library) {
-  return library
-      .lookup<NativeFunction<_Argon2HashNative>>(_argon2SymbolName)
-      .asFunction<_Argon2Hash>();
+/// Creates an [Argon2] instance backed by an injectable raw-hash callback.
+/// Intended for unit testing native return-code error handling.
+Argon2 createArgon2ForTesting({
+  required int Function(
+    int tCost,
+    int mCost,
+    int parallelism,
+    Pointer<Uint8> pwd,
+    int pwdLen,
+    Pointer<Uint8> salt,
+    int saltLen,
+    Pointer<Uint8> hash,
+    int hashLen,
+  )
+  hashRaw,
+  String? Function(int errorCode)? errorMessage,
+}) {
+  return _FfiArgon2(
+    _Argon2Bindings(
+      argon2dHashRaw: hashRaw,
+      argon2iHashRaw: hashRaw,
+      argon2idHashRaw: hashRaw,
+      formatErrorMessage: errorMessage,
+    ),
+  );
+}
+
+_Argon2Bindings _lookupArgon2Bindings(DynamicLibrary library) {
+  try {
+    final argon2d =
+        library
+            .lookup<NativeFunction<_Argon2HashRawNative>>(_argon2dSymbolName)
+            .asFunction<_Argon2HashRaw>();
+    final argon2i =
+        library
+            .lookup<NativeFunction<_Argon2HashRawNative>>(_argon2iSymbolName)
+            .asFunction<_Argon2HashRaw>();
+    final argon2id =
+        library
+            .lookup<NativeFunction<_Argon2HashRawNative>>(_argon2idSymbolName)
+            .asFunction<_Argon2HashRaw>();
+    String? Function(int errorCode)? formatErrorMessage;
+    if (library.providesSymbol(_argon2ErrorMessageSymbolName)) {
+      final nativeErrorMessage =
+          library
+              .lookup<NativeFunction<_Argon2ErrorMessageNative>>(
+                _argon2ErrorMessageSymbolName,
+              )
+              .asFunction<_Argon2ErrorMessage>();
+      formatErrorMessage = (errorCode) {
+        final msgPtr = nativeErrorMessage(errorCode);
+        return msgPtr == nullptr ? null : msgPtr.toDartString();
+      };
+    }
+    return _Argon2Bindings(
+      argon2dHashRaw: argon2d,
+      argon2iHashRaw: argon2i,
+      argon2idHashRaw: argon2id,
+      formatErrorMessage: formatErrorMessage,
+    );
+  } on ArgumentError catch (e) {
+    throw ZnnSdkException(
+      'Library libargon2 is missing required symbols '
+      '($_argon2dSymbolName, $_argon2iSymbolName, $_argon2idSymbolName): $e',
+    );
+  }
 }
 
 S _resolveArgon2Symbol<L, S>({
@@ -203,11 +290,13 @@ S _resolveArgon2Symbol<L, S>({
       try {
         final library = candidate.load();
         final symbol = lookupSymbol(library);
-        logger.info('Loaded $_argon2SymbolName on iOS via ${candidate.label}');
+        logger.info(
+          'Loaded Argon2 native symbols on iOS via ${candidate.label}',
+        );
         return symbol;
       } catch (e) {
         logger.fine(
-          'Unable to load $_argon2SymbolName on iOS via ${candidate.label}: $e',
+          'Unable to load Argon2 native symbols on iOS via ${candidate.label}: $e',
         );
         attempts.add('${candidate.label}: $e');
       }
@@ -367,34 +456,40 @@ Iterable<String> _findPubCacheArgon2LibDirs(String pubCachePath) {
 }
 
 void _validateArgon2Arguments(Argon2Arguments args) {
-  if (args.salt.length < 8) {
+  if (args.key.length > _argon2MaxUint32) {
     throw ZnnSdkException(
-      'Invalid Argon2 salt length: expected at least 8 bytes, '
+      'Invalid Argon2 key length: expected at most $_argon2MaxUint32 bytes, '
+      'got ${args.key.length}',
+    );
+  }
+  if (args.salt.length < 8 || args.salt.length > _argon2MaxUint32) {
+    throw ZnnSdkException(
+      'Invalid Argon2 salt length: expected 8..$_argon2MaxUint32 bytes, '
       'got ${args.salt.length}',
     );
   }
-  if (args.parallelism < 1) {
+  if (args.parallelism < 1 || args.parallelism > _argon2MaxLanes) {
     throw ZnnSdkException(
-      'Invalid Argon2 parallelism: expected at least 1, '
+      'Invalid Argon2 parallelism: expected 1..$_argon2MaxLanes, '
       'got ${args.parallelism}',
     );
   }
   final minMemory = 8 * args.parallelism;
-  if (args.memory < minMemory) {
+  if (args.memory < minMemory || args.memory > _argon2MaxUint32) {
     throw ZnnSdkException(
-      'Invalid Argon2 memory cost: expected at least $minMemory KiB '
+      'Invalid Argon2 memory cost: expected $minMemory..$_argon2MaxUint32 KiB '
       'for parallelism ${args.parallelism}, got ${args.memory}',
     );
   }
-  if (args.iterations < 1) {
+  if (args.iterations < 1 || args.iterations > _argon2MaxUint32) {
     throw ZnnSdkException(
-      'Invalid Argon2 iterations: expected at least 1, '
+      'Invalid Argon2 iterations: expected 1..$_argon2MaxUint32, '
       'got ${args.iterations}',
     );
   }
-  if (args.length < 4) {
+  if (args.length < 4 || args.length > _argon2MaxUint32) {
     throw ZnnSdkException(
-      'Invalid Argon2 output length: expected at least 4 bytes, '
+      'Invalid Argon2 output length: expected 4..$_argon2MaxUint32 bytes, '
       'got ${args.length}',
     );
   }
@@ -407,9 +502,9 @@ void _validateArgon2Arguments(Argon2Arguments args) {
 }
 
 class _FfiArgon2 extends Argon2 {
-  const _FfiArgon2(this._argon2Hash);
+  const _FfiArgon2(this._bindings);
 
-  final _Argon2Hash _argon2Hash;
+  final _Argon2Bindings _bindings;
 
   @override
   bool get isFfi => true;
@@ -421,40 +516,40 @@ class _FfiArgon2 extends Argon2 {
   Uint8List argon2(Argon2Arguments args) {
     _validateArgon2Arguments(args);
 
+    final hashFn = switch (args.type) {
+      0 => _bindings.argon2dHashRaw,
+      1 => _bindings.argon2iHashRaw,
+      2 => _bindings.argon2idHashRaw,
+      _ => throw ZnnSdkException('Invalid Argon2 type: ${args.type}'),
+    };
+
     Pointer<Uint8>? keyPtr;
     Pointer<Uint8>? saltPtr;
+    Pointer<Uint8>? hashPtr;
     try {
       keyPtr = _toNativeBytes(args.key);
       saltPtr = _toNativeBytes(args.salt);
-      final result = _argon2Hash(
+      hashPtr = calloc<Uint8>(args.length);
+
+      final rc = hashFn(
+        args.iterations,
+        args.memory,
+        args.parallelism,
         keyPtr,
         args.key.length,
         saltPtr,
         args.salt.length,
-        args.memory,
-        args.iterations,
-        args.parallelism,
+        hashPtr,
         args.length,
-        args.type,
-        args.version,
       );
-      if (result == nullptr) {
-        throw ZnnSdkException(
-          'Argon2 hashing failed: native library returned null',
-        );
+      if (rc != 0) {
+        final detail =
+            _bindings.formatErrorMessage?.call(rc) ??
+            'Argon2 failed with error code $rc';
+        throw ZnnSdkException('Argon2 hashing failed ($rc): $detail');
       }
-      final resultLength = result.length;
-      try {
-        final resultString = result.toDartString(length: resultLength);
-        return base64.decode(resultString);
-      } finally {
-        if (resultLength > 0) {
-          result
-              .cast<Uint8>()
-              .asTypedList(resultLength)
-              .fillRange(0, resultLength, 0);
-        }
-      }
+
+      return Uint8List.fromList(hashPtr.asTypedList(args.length));
     } finally {
       if (keyPtr != null) {
         if (args.key.isNotEmpty) {
@@ -463,7 +558,16 @@ class _FfiArgon2 extends Argon2 {
         calloc.free(keyPtr);
       }
       if (saltPtr != null) {
+        if (args.salt.isNotEmpty) {
+          saltPtr
+              .asTypedList(args.salt.length)
+              .fillRange(0, args.salt.length, 0);
+        }
         calloc.free(saltPtr);
+      }
+      if (hashPtr != null) {
+        hashPtr.asTypedList(args.length).fillRange(0, args.length, 0);
+        calloc.free(hashPtr);
       }
     }
   }

@@ -28,6 +28,17 @@ PowLibraryLoader _makeSendableLoader(String libPath) {
   return () => DynamicLibrary.open(libPath);
 }
 
+bool _allowMainIsolateLoaderOpen = false;
+
+PowLibraryLoader _makeWorkerArgumentErrorLoader(String mainIsolateDylibPath) {
+  return () {
+    if (_allowMainIsolateLoaderOpen) {
+      return DynamicLibrary.open(mainIsolateDylibPath);
+    }
+    throw ArgumentError('worker loader argument failure');
+  };
+}
+
 String _hostPowLibraryPath() {
   final fileName =
       Platform.isMacOS
@@ -40,6 +51,23 @@ String _hostPowLibraryPath() {
     'lib',
     'src',
     'pow',
+    'blobs',
+    fileName,
+  );
+}
+
+String _hostNonPowLibraryPath() {
+  final fileName =
+      Platform.isMacOS
+          ? 'libargon2_ffi.dylib'
+          : Platform.isWindows
+          ? 'argon2_ffi_plugin.dll'
+          : 'libargon2_ffi_plugin.so';
+  return path.join(
+    Directory.current.path,
+    'lib',
+    'src',
+    'argon2',
     'blobs',
     fileName,
   );
@@ -63,6 +91,9 @@ void main() {
   group('Platform dynamic library resolution', () {
     test('Android opens libpow_links.so directly without filesystem scans', () {
       final openedPaths = <String>[];
+      var fileExistsCalled = false;
+      var pubCacheResolved = false;
+      var pubCacheListed = false;
 
       final loaded = resolveDefaultPoWLibraryForTesting(
         isAndroid: true,
@@ -73,20 +104,35 @@ void main() {
         openProcess: () => fail('Android must not call DynamicLibrary.process'),
         openExecutable:
             () => fail('Android must not call DynamicLibrary.executable'),
-        fileExists: (_) => fail('Android must not call File.existsSync'),
-        resolvePubCachePath:
-            () => fail('Android must not inspect pub cache path'),
-        listPubCacheFiles: (_) => fail('Android must not scan pub cache'),
+        fileExists: (_) {
+          fileExistsCalled = true;
+          return false;
+        },
+        resolvePubCachePath: () {
+          pubCacheResolved = true;
+          return '';
+        },
+        listPubCacheFiles: (_) {
+          pubCacheListed = true;
+          return const <String>[];
+        },
         hasRequiredSymbols: (_) => true,
       );
 
       expect(loaded, same(realDylib));
       expect(openedPaths, equals(<String>['libpow_links.so']));
+      expect(fileExistsCalled, isFalse);
+      expect(pubCacheResolved, isFalse);
+      expect(pubCacheListed, isFalse);
     }, skip: !hasRealDylib ? 'Host native libpow_links not available' : null);
 
     test(
       'Android throws ZnnSdkException when libpow_links.so cannot be opened',
       () {
+        var fileExistsCalled = false;
+        var pubCacheResolved = false;
+        var pubCacheListed = false;
+
         expect(
           () => resolveDefaultPoWLibraryForTesting(
             isAndroid: true,
@@ -96,10 +142,18 @@ void main() {
                 () => fail('Android must not call DynamicLibrary.process'),
             openExecutable:
                 () => fail('Android must not call DynamicLibrary.executable'),
-            fileExists: (_) => fail('Android must not call File.existsSync'),
-            resolvePubCachePath:
-                () => fail('Android must not inspect pub cache path'),
-            listPubCacheFiles: (_) => fail('Android must not scan pub cache'),
+            fileExists: (_) {
+              fileExistsCalled = true;
+              return false;
+            },
+            resolvePubCachePath: () {
+              pubCacheResolved = true;
+              return '';
+            },
+            listPubCacheFiles: (_) {
+              pubCacheListed = true;
+              return const <String>[];
+            },
           ),
           throwsA(
             isA<ZnnSdkException>().having(
@@ -109,24 +163,39 @@ void main() {
             ),
           ),
         );
+        expect(fileExistsCalled, isFalse);
+        expect(pubCacheResolved, isFalse);
+        expect(pubCacheListed, isFalse);
       },
     );
 
     test(
       'Android throws ZnnSdkException when required symbols are missing',
       () {
+        var fileExistsCalled = false;
+        var pubCacheResolved = false;
+        var pubCacheListed = false;
+
         expect(
           () => resolveDefaultPoWLibraryForTesting(
             isAndroid: true,
-            openLibrary: (_) => DynamicLibrary.process(),
+            openLibrary: (_) => DynamicLibrary.executable(),
             openProcess:
                 () => fail('Android must not call DynamicLibrary.process'),
             openExecutable:
                 () => fail('Android must not call DynamicLibrary.executable'),
-            fileExists: (_) => fail('Android must not call File.existsSync'),
-            resolvePubCachePath:
-                () => fail('Android must not inspect pub cache path'),
-            listPubCacheFiles: (_) => fail('Android must not scan pub cache'),
+            fileExists: (_) {
+              fileExistsCalled = true;
+              return false;
+            },
+            resolvePubCachePath: () {
+              pubCacheResolved = true;
+              return '';
+            },
+            listPubCacheFiles: (_) {
+              pubCacheListed = true;
+              return const <String>[];
+            },
             hasRequiredSymbols: (_) => false,
           ),
           throwsA(
@@ -137,6 +206,9 @@ void main() {
             ),
           ),
         );
+        expect(fileExistsCalled, isFalse);
+        expect(pubCacheResolved, isFalse);
+        expect(pubCacheListed, isFalse);
       },
     );
 
@@ -144,6 +216,9 @@ void main() {
       'iOS prefers pow_links.framework/pow_links without File.existsSync',
       () {
         final attempts = <String>[];
+        var fileExistsCalled = false;
+        var pubCacheResolved = false;
+        var pubCacheListed = false;
 
         final loaded = resolveDefaultPoWLibraryForTesting(
           isIOS: true,
@@ -153,16 +228,24 @@ void main() {
           },
           openProcess: () {
             attempts.add('process');
-            return DynamicLibrary.process();
+            return DynamicLibrary.executable();
           },
           openExecutable: () {
             attempts.add('executable');
             return DynamicLibrary.executable();
           },
-          fileExists: (_) => fail('iOS must not call File.existsSync'),
-          resolvePubCachePath:
-              () => fail('iOS must not inspect pub cache path'),
-          listPubCacheFiles: (_) => fail('iOS must not scan pub cache'),
+          fileExists: (_) {
+            fileExistsCalled = true;
+            return false;
+          },
+          resolvePubCachePath: () {
+            pubCacheResolved = true;
+            return '';
+          },
+          listPubCacheFiles: (_) {
+            pubCacheListed = true;
+            return const <String>[];
+          },
         );
 
         expect(loaded, same(realDylib));
@@ -170,6 +253,9 @@ void main() {
           attempts,
           equals(<String>['open:pow_links.framework/pow_links']),
         );
+        expect(fileExistsCalled, isFalse);
+        expect(pubCacheResolved, isFalse);
+        expect(pubCacheListed, isFalse);
       },
       skip: !hasRealDylib ? 'Host native libpow_links not available' : null,
     );
@@ -178,6 +264,9 @@ void main() {
       'iOS falls back from framework to process when framework is absent',
       () {
         final attempts = <String>[];
+        var fileExistsCalled = false;
+        var pubCacheResolved = false;
+        var pubCacheListed = false;
 
         final loaded = resolveDefaultPoWLibraryForTesting(
           isIOS: true,
@@ -193,10 +282,18 @@ void main() {
             attempts.add('executable');
             return DynamicLibrary.executable();
           },
-          fileExists: (_) => fail('iOS must not call File.existsSync'),
-          resolvePubCachePath:
-              () => fail('iOS must not inspect pub cache path'),
-          listPubCacheFiles: (_) => fail('iOS must not scan pub cache'),
+          fileExists: (_) {
+            fileExistsCalled = true;
+            return false;
+          },
+          resolvePubCachePath: () {
+            pubCacheResolved = true;
+            return '';
+          },
+          listPubCacheFiles: (_) {
+            pubCacheListed = true;
+            return const <String>[];
+          },
         );
 
         expect(loaded, same(realDylib));
@@ -204,6 +301,9 @@ void main() {
           attempts,
           equals(<String>['open:pow_links.framework/pow_links', 'process']),
         );
+        expect(fileExistsCalled, isFalse);
+        expect(pubCacheResolved, isFalse);
+        expect(pubCacheListed, isFalse);
       },
       skip: !hasRealDylib ? 'Host native libpow_links not available' : null,
     );
@@ -211,7 +311,10 @@ void main() {
     test('iOS falls back from framework -> process -> executable when earlier '
         'handles lack symbols', () {
       final attempts = <String>[];
-      final processWithoutSymbols = DynamicLibrary.process();
+      final processWithoutSymbols = DynamicLibrary.executable();
+      var fileExistsCalled = false;
+      var pubCacheResolved = false;
+      var pubCacheListed = false;
 
       final loaded = resolveDefaultPoWLibraryForTesting(
         isIOS: true,
@@ -227,9 +330,18 @@ void main() {
           attempts.add('executable');
           return realDylib;
         },
-        fileExists: (_) => fail('iOS must not call File.existsSync'),
-        resolvePubCachePath: () => fail('iOS must not inspect pub cache path'),
-        listPubCacheFiles: (_) => fail('iOS must not scan pub cache'),
+        fileExists: (_) {
+          fileExistsCalled = true;
+          return false;
+        },
+        resolvePubCachePath: () {
+          pubCacheResolved = true;
+          return '';
+        },
+        listPubCacheFiles: (_) {
+          pubCacheListed = true;
+          return const <String>[];
+        },
         hasRequiredSymbols: (dylib) => identical(dylib, realDylib),
       );
 
@@ -242,11 +354,17 @@ void main() {
           'executable',
         ]),
       );
+      expect(fileExistsCalled, isFalse);
+      expect(pubCacheResolved, isFalse);
+      expect(pubCacheListed, isFalse);
     }, skip: !hasRealDylib ? 'Host native libpow_links not available' : null);
 
     test('iOS throws ZnnSdkException only after framework, process, and '
         'executable all lack required symbols', () {
       final attempts = <String>[];
+      var fileExistsCalled = false;
+      var pubCacheResolved = false;
+      var pubCacheListed = false;
 
       expect(
         () => resolveDefaultPoWLibraryForTesting(
@@ -257,16 +375,24 @@ void main() {
           },
           openProcess: () {
             attempts.add('process');
-            return DynamicLibrary.process();
+            return DynamicLibrary.executable();
           },
           openExecutable: () {
             attempts.add('executable');
             return DynamicLibrary.executable();
           },
-          fileExists: (_) => fail('iOS must not call File.existsSync'),
-          resolvePubCachePath:
-              () => fail('iOS must not inspect pub cache path'),
-          listPubCacheFiles: (_) => fail('iOS must not scan pub cache'),
+          fileExists: (_) {
+            fileExistsCalled = true;
+            return false;
+          },
+          resolvePubCachePath: () {
+            pubCacheResolved = true;
+            return '';
+          },
+          listPubCacheFiles: (_) {
+            pubCacheListed = true;
+            return const <String>[];
+          },
           hasRequiredSymbols: (_) => false,
         ),
         throwsA(
@@ -291,6 +417,9 @@ void main() {
           'executable',
         ]),
       );
+      expect(fileExistsCalled, isFalse);
+      expect(pubCacheResolved, isFalse);
+      expect(pubCacheListed, isFalse);
     });
 
     test(
@@ -523,6 +652,67 @@ void main() {
         );
       },
       skip: !hasRealDylib ? 'Host native libpow_links not available' : null,
+    );
+
+    test(
+      'surfaces real worker ArgumentError from sendable loader instead of misreporting as unsendable',
+      () async {
+        _allowMainIsolateLoaderOpen = true;
+        addTearDown(() {
+          _allowMainIsolateLoaderOpen = false;
+        });
+        configurePoWLibraryLoader(
+          _makeWorkerArgumentErrorLoader(realDylibPath),
+        );
+
+        await expectLater(
+          generatePoW(emptyHash, 100000),
+          throwsA(
+            isA<ArgumentError>().having(
+              (e) => e.message,
+              'message',
+              'worker loader argument failure',
+            ),
+          ),
+        );
+      },
+      skip: !hasRealDylib ? 'Host native libpow_links not available' : null,
+    );
+
+    test(
+      'wraps missing-symbol error from custom loader and libraryPath in ZnnSdkException',
+      () {
+        final nonPowPath = _hostNonPowLibraryPath();
+        final nonPowDylib = DynamicLibrary.open(nonPowPath);
+
+        configurePoWLibraryLoader(() => nonPowDylib);
+        expect(
+          initializePoWLinks,
+          throwsA(
+            isA<ZnnSdkException>().having(
+              (e) => e.message,
+              'message',
+              contains('missing required symbols'),
+            ),
+          ),
+        );
+
+        configurePoWLibraryLoader(null, libraryPath: nonPowPath);
+        expect(
+          initializePoWLinks,
+          throwsA(
+            isA<ZnnSdkException>().having(
+              (e) => e.message,
+              'message',
+              contains('missing required symbols'),
+            ),
+          ),
+        );
+      },
+      skip:
+          !File(_hostNonPowLibraryPath()).existsSync()
+              ? 'Host non-PoW native library not available'
+              : null,
     );
   });
 

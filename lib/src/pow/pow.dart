@@ -62,12 +62,21 @@ bool _defaultHasRequiredSymbols(DynamicLibrary dylib) {
 
 void _bindPoWFunctions(DynamicLibrary dylib) {
   // Look up both native functions before mutating cached state.
-  final generatePoWPointer = dylib.lookup<NativeFunction<_GeneratePowFunc>>(
-    'generatePoW',
-  );
-  final benchmarkPointer = dylib.lookup<NativeFunction<_BenchmarkPowFunc>>(
-    'benchmark',
-  );
+  final Pointer<NativeFunction<_GeneratePowFunc>> generatePoWPointer;
+  final Pointer<NativeFunction<_BenchmarkPowFunc>> benchmarkPointer;
+  try {
+    generatePoWPointer = dylib.lookup<NativeFunction<_GeneratePowFunc>>(
+      'generatePoW',
+    );
+    benchmarkPointer = dylib.lookup<NativeFunction<_BenchmarkPowFunc>>(
+      'benchmark',
+    );
+  } on ArgumentError catch (e) {
+    throw ZnnSdkException(
+      'Library libpow_links is missing required symbols '
+      '(generatePoW, benchmark): $e',
+    );
+  }
 
   _generatePoWFunction = generatePoWPointer.asFunction<_GeneratePoW>();
   _benchmarkFunction = benchmarkPointer.asFunction<_BenchmarkPoW>();
@@ -454,8 +463,9 @@ void _generatePowFunction(_GeneratePowFunctionArguments args) {
 
 Future<String> _runPoWInIsolate<T>(
   void Function(T message) entryPoint,
-  T Function(SendPort sendPort) buildMessage,
-) async {
+  T Function(SendPort sendPort) buildMessage, {
+  Object Function(ArgumentError error)? onSpawnArgumentError,
+}) async {
   // Using a single ReceivePort with a typed message protocol guarantees strict
   // FIFO ordering between worker results, VM onError lists, and onExit null
   // signals (per Isolate.addOnExitListener ordering guarantees).
@@ -499,13 +509,20 @@ Future<String> _runPoWInIsolate<T>(
       }
     });
 
-    isolate = await Isolate.spawn<T>(
-      entryPoint,
-      buildMessage(port.sendPort),
-      onError: port.sendPort,
-      onExit: port.sendPort,
-      errorsAreFatal: true,
-    );
+    try {
+      isolate = await Isolate.spawn<T>(
+        entryPoint,
+        buildMessage(port.sendPort),
+        onError: port.sendPort,
+        onExit: port.sendPort,
+        errorsAreFatal: true,
+      );
+    } on ArgumentError catch (e) {
+      if (onSpawnArgumentError != null) {
+        throw onSpawnArgumentError(e);
+      }
+      rethrow;
+    }
 
     return await completer.future;
   } finally {
@@ -535,32 +552,29 @@ Future<String> generatePoW(Hash hash, int? difficulty) async {
   final isolateLibraryPath = _powLibraryPath ?? _resolvedLibraryPath;
   final isolateLibraryLoader =
       isolateLibraryPath == null ? _powLibraryLoader : null;
-  try {
-    final ansHex = await _runPoWInIsolate<_GeneratePowFunctionArguments>(
-      _generatePowFunction,
-      (sendPort) => _GeneratePowFunctionArguments(
-        hash,
-        difficulty,
-        sendPort,
-        libraryPath: isolateLibraryPath,
-        libraryLoader: isolateLibraryLoader,
-      ),
-    );
+  final ansHex = await _runPoWInIsolate<_GeneratePowFunctionArguments>(
+    _generatePowFunction,
+    (sendPort) => _GeneratePowFunctionArguments(
+      hash,
+      difficulty,
+      sendPort,
+      libraryPath: isolateLibraryPath,
+      libraryLoader: isolateLibraryLoader,
+    ),
+    onSpawnArgumentError:
+        isolateLibraryLoader == null
+            ? null
+            : (e) => StateError(
+              'Configured PowLibraryLoader cannot be sent to the PoW worker isolate '
+              '($e). Pass a sendable loader or provide libraryPath to '
+              'configurePoWLibraryLoader(loader, libraryPath: ...).',
+            ),
+  );
 
-    logger.info(
-      'Generated nonce $ansHex for hash ${hash.toString()} with difficulty $difficulty',
-    );
-    return ansHex;
-  } on ArgumentError catch (e) {
-    if (isolateLibraryLoader != null) {
-      throw StateError(
-        'Configured PowLibraryLoader cannot be sent to the PoW worker isolate '
-        '($e). Pass a sendable loader or provide libraryPath to '
-        'configurePoWLibraryLoader(loader, libraryPath: ...).',
-      );
-    }
-    rethrow;
-  }
+  logger.info(
+    'Generated nonce $ansHex for hash ${hash.toString()} with difficulty $difficulty',
+  );
+  return ansHex;
 }
 
 // Generates a nonce for the empty hash. Does not use a random nonce.

@@ -1,9 +1,19 @@
+import 'dart:ffi';
 import 'dart:io';
+import 'dart:isolate';
 
 import 'package:path/path.dart' as path;
 import 'package:test/test.dart';
 import 'package:znn_sdk_dart/src/global.dart' show resetZnnPathsForTesting;
 import 'package:znn_sdk_dart/znn_sdk_dart.dart';
+
+DynamicLibrary _throwingSendableArgon2Loader() {
+  throw StateError('sentinel error from sendable argon2 loader');
+}
+
+DynamicLibrary _argumentErrorSendableArgon2Loader() {
+  throw ArgumentError('sentinel argument error from sendable argon2 loader');
+}
 
 class _FakeWalletManager implements WalletManager {
   @override
@@ -633,6 +643,10 @@ void main() {
       () async {
         final blobPath = hostArgon2BlobPath();
         if (blobPath == null) {
+          markTestSkipped(
+            'Host desktop Argon2 library blob is not available on '
+            '${Platform.operatingSystem}',
+          );
           return;
         }
 
@@ -672,6 +686,102 @@ void main() {
           saved.file,
         );
         expect(restored.entropy, store.entropy);
+      },
+    );
+
+    test(
+      'forwards sendable Argon2LibraryLoader into worker isolate when libraryPath is omitted',
+      () async {
+        final tempDir = Directory.systemTemp.createTempSync(
+          'znn_save_sendable_',
+        );
+        addTearDown(() => tempDir.deleteSync(recursive: true));
+
+        configureArgon2LibraryLoader(_throwingSendableArgon2Loader);
+
+        final store = await KeyStore.newRandom();
+        final manager = KeyStoreManager(walletPath: tempDir);
+
+        await expectLater(
+          manager
+              .saveKeyStore(store, 'test-password', name: 'wallet-sendable')
+              .timeout(const Duration(seconds: 10)),
+          throwsA(
+            isA<StateError>().having(
+              (e) => e.message,
+              'message',
+              contains('sentinel error from sendable argon2 loader'),
+            ),
+          ),
+        );
+      },
+    );
+
+    test(
+      'surfaces ArgumentError thrown inside worker isolate by a sendable Argon2LibraryLoader',
+      () async {
+        final tempDir = Directory.systemTemp.createTempSync(
+          'znn_save_arg_err_',
+        );
+        addTearDown(() => tempDir.deleteSync(recursive: true));
+
+        configureArgon2LibraryLoader(_argumentErrorSendableArgon2Loader);
+
+        final store = await KeyStore.newRandom();
+        final manager = KeyStoreManager(walletPath: tempDir);
+
+        await expectLater(
+          manager
+              .saveKeyStore(store, 'test-password', name: 'wallet-arg-err')
+              .timeout(const Duration(seconds: 10)),
+          throwsA(
+            isA<ArgumentError>().having(
+              (e) => e.message,
+              'message',
+              contains('sentinel argument error from sendable argon2 loader'),
+            ),
+          ),
+        );
+      },
+    );
+
+    test(
+      'throws descriptive StateError when non-sendable Argon2LibraryLoader is configured without libraryPath',
+      () async {
+        final tempDir = Directory.systemTemp.createTempSync(
+          'znn_save_nonsendable_',
+        );
+        addTearDown(() => tempDir.deleteSync(recursive: true));
+
+        final unsendablePort = ReceivePort();
+        addTearDown(unsendablePort.close);
+
+        configureArgon2LibraryLoader(() {
+          // Capturing a ReceivePort makes this closure non-sendable across
+          // Isolate.spawn boundaries.
+          unsendablePort.hashCode;
+          return DynamicLibrary.executable();
+        });
+
+        final store = await KeyStore.newRandom();
+        final manager = KeyStoreManager(walletPath: tempDir);
+
+        await expectLater(
+          manager
+              .saveKeyStore(store, 'test-password', name: 'wallet-nonsendable')
+              .timeout(const Duration(seconds: 10)),
+          throwsA(
+            isA<StateError>().having(
+              (e) => e.message,
+              'message',
+              allOf(
+                contains('Argon2LibraryLoader'),
+                contains('cannot be sent'),
+                contains('libraryPath'),
+              ),
+            ),
+          ),
+        );
       },
     );
   });

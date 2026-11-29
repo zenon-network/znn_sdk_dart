@@ -3,7 +3,11 @@ library znn_sdk_dart;
 export 'src/abi/abi.dart';
 export 'src/api/api.dart';
 export 'src/argon2/argon2.dart'
-    hide configuredArgon2LibraryPath, resolveArgon2SymbolForTesting;
+    hide
+        configuredArgon2LibraryLoader,
+        configuredArgon2LibraryPath,
+        createArgon2ForTesting,
+        resolveArgon2SymbolForTesting;
 export 'src/client/client.dart';
 export 'src/crypto/crypto.dart';
 export 'src/embedded/embedded.dart';

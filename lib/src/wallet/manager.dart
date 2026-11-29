@@ -24,6 +24,7 @@ class SaveKeyStoreArguments {
   final String name;
   final SendPort port;
   final String? argon2LibraryPath;
+  final Argon2LibraryLoader? argon2LibraryLoader;
 
   SaveKeyStoreArguments(
     this.store,
@@ -31,6 +32,7 @@ class SaveKeyStoreArguments {
     this.name,
     this.port, {
     this.argon2LibraryPath,
+    this.argon2LibraryLoader,
   });
 }
 
@@ -51,6 +53,8 @@ Future<void> saveKeyStoreFunction(SaveKeyStoreArguments args) async {
   try {
     if (args.argon2LibraryPath != null) {
       configureArgon2LibraryLoader(null, libraryPath: args.argon2LibraryPath);
+    } else if (args.argon2LibraryLoader != null) {
+      configureArgon2LibraryLoader(args.argon2LibraryLoader);
     }
     final baseAddress = await (await args.store.getAccount()).getAddress();
     final encrypted = await EncryptedFile.encrypt(
@@ -131,20 +135,36 @@ class KeyStoreManager implements WalletManager {
         }
       });
 
+      final isolateLibraryPath = configuredArgon2LibraryPath;
+      final isolateLibraryLoader =
+          isolateLibraryPath == null ? configuredArgon2LibraryLoader : null;
       final args = SaveKeyStoreArguments(
         store,
         password,
         name,
         port.sendPort,
-        argon2LibraryPath: configuredArgon2LibraryPath,
+        argon2LibraryPath: isolateLibraryPath,
+        argon2LibraryLoader: isolateLibraryLoader,
       );
-      isolate = await Isolate.spawn<SaveKeyStoreArguments>(
-        saveKeyStoreFunction,
-        args,
-        onError: port.sendPort,
-        onExit: port.sendPort,
-        errorsAreFatal: true,
-      );
+      try {
+        isolate = await Isolate.spawn<SaveKeyStoreArguments>(
+          saveKeyStoreFunction,
+          args,
+          onError: port.sendPort,
+          onExit: port.sendPort,
+          errorsAreFatal: true,
+        );
+      } on ArgumentError catch (e) {
+        if (isolateLibraryLoader != null) {
+          throw StateError(
+            'Configured Argon2LibraryLoader cannot be sent to the KeyStore '
+            'save worker isolate ($e). Pass a sendable loader or provide '
+            'libraryPath to configureArgon2LibraryLoader(loader, '
+            'libraryPath: ...).',
+          );
+        }
+        rethrow;
+      }
 
       encoded = await completer.future;
     } finally {
