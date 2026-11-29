@@ -577,11 +577,11 @@ Future<String> generatePoW(Hash hash, int? difficulty) async {
   return ansHex;
 }
 
-// Generates a nonce for the empty hash. Does not use a random nonce.
-//
-// Expects
-// - difficulty 10'000'000
-// - runtime ~800 ms
+/// Generates a deterministic nonce for [emptyHash] starting from a zero seed
+/// (does not use random entropy).
+///
+/// Useful for benchmarking native PoW throughput; runtime scales with
+/// [difficulty] and varies by CPU and architecture.
 String benchmarkPoW(int difficulty) {
   if (_benchmarkFunction == null) {
     initializePoWLinks();

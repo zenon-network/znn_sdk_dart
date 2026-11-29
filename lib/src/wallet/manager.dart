@@ -173,9 +173,9 @@ class KeyStoreManager implements WalletManager {
       isolate?.kill(priority: Isolate.immediate);
     }
 
-    logger.info(encoded);
     final location = File(path.join(walletPath.path, name));
     await location.writeAsString(encoded);
+    logger.fine('Saved keystore ${path.basename(location.path)}');
     return KeyStoreDefinition(file: location);
   }
 

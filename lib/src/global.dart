@@ -122,7 +122,7 @@ ZnnPaths _getDefaultPaths() {
   );
 }
 
-ZnnPaths get znnDefaultPaths {
+ZnnPaths _resolveZnnPaths() {
   final configured = _znnPaths;
   if (configured != null) {
     return configured;
@@ -154,12 +154,23 @@ ZnnPaths get znnDefaultPaths {
   return _znnPaths!;
 }
 
+/// Returns a defensive copy of the active [ZnnPaths] so mutating the returned
+/// object cannot mutate internal SDK state.
+ZnnPaths get znnDefaultPaths {
+  final resolved = _resolveZnnPaths();
+  return ZnnPaths(
+    main: resolved.main,
+    wallet: resolved.wallet,
+    cache: resolved.cache,
+  );
+}
+
 set znnDefaultPaths(ZnnPaths paths) {
   configureZnnPaths(paths);
 }
 
 Directory get znnDefaultDirectory =>
-    _znnPaths?.main ?? _mainOverride ?? znnDefaultPaths.main;
+    _znnPaths?.main ?? _mainOverride ?? _resolveZnnPaths().main;
 
 set znnDefaultDirectory(Directory directory) {
   if (_znnPaths != null) {
@@ -170,7 +181,7 @@ set znnDefaultDirectory(Directory directory) {
 }
 
 Directory get znnDefaultWalletDirectory =>
-    _znnPaths?.wallet ?? _walletOverride ?? znnDefaultPaths.wallet;
+    _znnPaths?.wallet ?? _walletOverride ?? _resolveZnnPaths().wallet;
 
 set znnDefaultWalletDirectory(Directory directory) {
   if (_znnPaths != null) {
@@ -181,7 +192,7 @@ set znnDefaultWalletDirectory(Directory directory) {
 }
 
 Directory get znnDefaultCacheDirectory =>
-    _znnPaths?.cache ?? _cacheOverride ?? znnDefaultPaths.cache;
+    _znnPaths?.cache ?? _cacheOverride ?? _resolveZnnPaths().cache;
 
 set znnDefaultCacheDirectory(Directory directory) {
   if (_znnPaths != null) {
@@ -192,14 +203,26 @@ set znnDefaultCacheDirectory(Directory directory) {
 }
 
 void ensureDirectoriesExist() {
-  if (!znnDefaultDirectory.existsSync()) {
-    znnDefaultDirectory.createSync(recursive: true);
+  final os = _operatingSystemProvider();
+  final hasExplicitMain = _znnPaths != null || _mainOverride != null;
+  final hasWalletAndCacheOverrides =
+      _walletOverride != null && _cacheOverride != null;
+  final shouldEnsureMain =
+      hasExplicitMain ||
+      (os != 'android' && os != 'ios' && !hasWalletAndCacheOverrides);
+
+  final Directory? mainDir = shouldEnsureMain ? znnDefaultDirectory : null;
+  final Directory walletDir = znnDefaultWalletDirectory;
+  final Directory cacheDir = znnDefaultCacheDirectory;
+
+  if (mainDir != null && !mainDir.existsSync()) {
+    mainDir.createSync(recursive: true);
   }
-  if (!znnDefaultWalletDirectory.existsSync()) {
-    znnDefaultWalletDirectory.createSync(recursive: true);
+  if (!walletDir.existsSync()) {
+    walletDir.createSync(recursive: true);
   }
-  if (!znnDefaultCacheDirectory.existsSync()) {
-    znnDefaultCacheDirectory.createSync(recursive: true);
+  if (!cacheDir.existsSync()) {
+    cacheDir.createSync(recursive: true);
   }
 }
 

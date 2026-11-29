@@ -2,6 +2,7 @@ import 'dart:ffi';
 import 'dart:io';
 import 'dart:isolate';
 
+import 'package:logging/logging.dart';
 import 'package:path/path.dart' as path;
 import 'package:test/test.dart';
 import 'package:znn_sdk_dart/src/global.dart' show resetZnnPathsForTesting;
@@ -132,6 +133,55 @@ void main() {
 
         // Idempotent on repeat calls.
         expect(ensureDirectoriesExist, returnsNormally);
+      },
+    );
+
+    test(
+      'znnDefaultPaths returns a defensive copy so mutating it cannot alter SDK state',
+      () {
+        final tempDir = Directory.systemTemp.createTempSync('znn_def_copy_');
+        addTearDown(() => tempDir.deleteSync(recursive: true));
+
+        final paths = ZnnPaths(
+          main: Directory(path.join(tempDir.path, 'main')),
+          wallet: Directory(path.join(tempDir.path, 'wallet')),
+          cache: Directory(path.join(tempDir.path, 'cache')),
+        );
+        configureZnnPaths(paths);
+
+        final snapshot = znnDefaultPaths;
+        snapshot.main = Directory(path.join(tempDir.path, 'elsewhere_main'));
+        snapshot.wallet = Directory('/elsewhere');
+        snapshot.cache = Directory(path.join(tempDir.path, 'elsewhere_cache'));
+
+        expect(znnDefaultDirectory.path, paths.main.path);
+        expect(znnDefaultWalletDirectory.path, paths.wallet.path);
+        expect(znnDefaultCacheDirectory.path, paths.cache.path);
+        expect(znnDefaultPaths.wallet.path, paths.wallet.path);
+      },
+    );
+
+    test(
+      'ensureDirectoriesExist creates wallet and cache on Android when only those overrides are set',
+      () {
+        final tempDir = Directory.systemTemp.createTempSync('znn_android_wc_');
+        addTearDown(() => tempDir.deleteSync(recursive: true));
+
+        resetZnnPathsForTesting(
+          operatingSystem: 'android',
+          environment: const {},
+        );
+
+        final walletDir = Directory(path.join(tempDir.path, 'wallet'));
+        final cacheDir = Directory(path.join(tempDir.path, 'cache'));
+        znnDefaultWalletDirectory = walletDir;
+        znnDefaultCacheDirectory = cacheDir;
+
+        expect(ensureDirectoriesExist, returnsNormally);
+        expect(walletDir.existsSync(), isTrue);
+        expect(cacheDir.existsSync(), isTrue);
+        // Unconfigured main still requires explicit configuration if read.
+        expect(() => znnDefaultDirectory, throwsA(isA<StateError>()));
       },
     );
   });
@@ -676,10 +726,33 @@ void main() {
         final store = await KeyStore.newRandom();
         final manager = KeyStoreManager(walletPath: tempDir);
 
+        final previousLevel = Logger.root.level;
+        Logger.root.level = Level.ALL;
+        final loggedRecords = <LogRecord>[];
+        final logSub = logger.onRecord.listen(loggedRecords.add);
+        addTearDown(() async {
+          await logSub.cancel();
+          Logger.root.level = previousLevel;
+        });
+
         final saved = await manager
             .saveKeyStore(store, 'test-password', name: 'wallet-a')
             .timeout(const Duration(seconds: 15));
         expect(saved.file.existsSync(), isTrue);
+
+        // Must not leak encrypted keystore JSON at INFO; logs only filename at FINE.
+        expect(
+          loggedRecords.any((r) => r.message.contains('cipherData')),
+          isFalse,
+        );
+        expect(
+          loggedRecords.any(
+            (r) =>
+                r.level == Level.FINE &&
+                r.message.contains('Saved keystore wallet-a'),
+          ),
+          isTrue,
+        );
 
         final restored = await manager.readKeyStore(
           'test-password',

@@ -2,6 +2,7 @@ import 'dart:ffi';
 import 'dart:io';
 import 'dart:isolate';
 
+import 'package:hex/hex.dart';
 import 'package:path/path.dart' as path;
 import 'package:test/test.dart';
 import 'package:znn_sdk_dart/src/pow/pow.dart'
@@ -71,6 +72,43 @@ String _hostNonPowLibraryPath() {
     'blobs',
     fileName,
   );
+}
+
+BigInt _decodeLittleEndianUint64(List<int> bytes) {
+  var value = BigInt.zero;
+  for (var i = 7; i >= 0; i--) {
+    value = (value << 8) | BigInt.from(bytes[i]);
+  }
+  return value;
+}
+
+/// Verifies a PoW nonce against the exact target calculation in
+/// `znn-pow-links-cpp/src/pow_links.cpp`:
+/// - hashes the 40-byte buffer `nonce (8 bytes) || hash (32 bytes)` with
+///   SHA3-256 (`Crypto.digest`)
+/// - interprets the first 8 digest bytes as an unsigned 64-bit little-endian
+///   integer
+/// - compares against `2^64 - floor(2^64 / difficulty)` (0 for
+///   `difficulty <= 0`) using `>=`.
+bool _meetsPoWTarget(Hash hash, String nonceHex, int difficulty) {
+  final nonceBytes = HEX.decode(nonceHex);
+  if (nonceBytes.length != 8) {
+    return false;
+  }
+  final hashBytes = hash.getBytes();
+  if (hashBytes == null || hashBytes.length != Hash.length) {
+    return false;
+  }
+
+  final target =
+      difficulty <= 0
+          ? BigInt.zero
+          : (BigInt.one << 64) -
+              ((BigInt.one << 64) ~/ BigInt.from(difficulty));
+
+  final digest = Crypto.digest(<int>[...nonceBytes, ...hashBytes]);
+  final digestValue = _decodeLittleEndianUint64(digest.sublist(0, 8));
+  return digestValue >= target;
 }
 
 void main() {
@@ -725,25 +763,64 @@ void main() {
   });
 
   group('Desktop native FFI execution', () {
+    test('SHA3-256 target helper accepts known benchmark nonce and rejects '
+        'dummy nonces', () {
+      expect(_meetsPoWTarget(emptyHash, '2ffd000000000000', 100000), isTrue);
+      expect(_meetsPoWTarget(emptyHash, '0000000000000000', 100000), isFalse);
+      expect(_meetsPoWTarget(emptyHash, 'deadbeefcafebabe', 100000), isFalse);
+    });
+
     test(
-      'generatePoW returns a valid hex nonce for emptyHash at 100000',
+      'generatePoW returns a valid hex nonce satisfying the SHA3-256 target',
       () async {
-        final nonce = await generatePoW(emptyHash, 100000);
+        const difficulty = 100000;
+        final nonce = await generatePoW(emptyHash, difficulty);
 
         expect(nonce, matches(RegExp(r'^[0-9a-fA-F]{16}$')));
         expect(nonce, isNot(equals('0000000000000000')));
+        expect(_meetsPoWTarget(emptyHash, nonce, difficulty), isTrue);
+
+        // Ensure the verifier rejects an unmined dummy/zero nonce.
+        expect(
+          _meetsPoWTarget(emptyHash, '0000000000000000', difficulty),
+          isFalse,
+        );
+        expect(
+          _meetsPoWTarget(emptyHash, 'deadbeefcafebabe', difficulty),
+          isFalse,
+        );
+
+        // Also verify against a non-empty hash.
+        final nonEmptyHash = Hash.digest(<int>[1, 2, 3, 4]);
+        final nonEmptyNonce = await generatePoW(nonEmptyHash, difficulty);
+        expect(nonEmptyNonce, matches(RegExp(r'^[0-9a-fA-F]{16}$')));
+        expect(
+          _meetsPoWTarget(nonEmptyHash, nonEmptyNonce, difficulty),
+          isTrue,
+        );
+        expect(
+          _meetsPoWTarget(nonEmptyHash, '0000000000000000', difficulty),
+          isFalse,
+        );
       },
       skip: !hasRealDylib ? 'Host native libpow_links not available' : null,
     );
 
     test(
-      'benchmarkPoW returns a deterministic valid hex nonce without crashing',
+      'benchmarkPoW returns the deterministic valid hex nonce for 100000',
       () {
-        final first = benchmarkPoW(100000);
-        final second = benchmarkPoW(100000);
+        const difficulty = 100000;
+        const expectedNonce = '2ffd000000000000';
+        final first = benchmarkPoW(difficulty);
+        final second = benchmarkPoW(difficulty);
 
-        expect(first, matches(RegExp(r'^[0-9a-fA-F]{16}$')));
-        expect(second, equals(first));
+        expect(first, equals(expectedNonce));
+        expect(second, equals(expectedNonce));
+        expect(_meetsPoWTarget(emptyHash, first, difficulty), isTrue);
+        expect(
+          _meetsPoWTarget(emptyHash, '0000000000000000', difficulty),
+          isFalse,
+        );
       },
       skip: !hasRealDylib ? 'Host native libpow_links not available' : null,
     );
