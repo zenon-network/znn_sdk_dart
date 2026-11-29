@@ -8,7 +8,9 @@ import 'package:znn_sdk_dart/src/pow/pow.dart';
 import 'package:znn_sdk_dart/src/utils/utils.dart';
 import 'package:znn_sdk_dart/src/wallet/wallet.dart';
 
-var noKeyPairSelectedException = ZnnSdkException('No default wallet account selected');
+var noKeyPairSelectedException = ZnnSdkException(
+  'No default wallet account selected',
+);
 
 class Zenon {
   static final Zenon _singleton = Zenon._internal();
@@ -18,7 +20,8 @@ class Zenon {
   WalletDefinition? defaultKeyStorePath;
 
   late WsClient wsClient;
-  late WalletManager keyStoreManager;
+  WalletManager? _customKeyStoreManager;
+  KeyStoreManager? _defaultKeyStoreManager;
 
   late api.LedgerApi ledger;
   late api.StatsApi stats;
@@ -30,8 +33,6 @@ class Zenon {
   }
 
   Zenon._internal() {
-    keyStoreManager = KeyStoreManager(walletPath: znnDefaultWalletDirectory);
-
     wsClient = WsClient();
     ledger = api.LedgerApi();
     stats = api.StatsApi();
@@ -44,15 +45,56 @@ class Zenon {
     subscribe.setClient(wsClient);
   }
 
-  Future<AccountBlockTemplate> send(AccountBlockTemplate transaction,
-      {WalletAccount? currentKeyPair, void Function(PowStatus)? generatingPowCallback, waitForRequiredPlasma = false}) async {
-    currentKeyPair ??= defaultKeyPair;
-    if (currentKeyPair == null) throw noKeyPairSelectedException;
-    return BlockUtils.send(transaction, currentKeyPair, generatingPowCallback: generatingPowCallback, waitForRequiredPlasma: waitForRequiredPlasma);
+  WalletManager get keyStoreManager {
+    final custom = _customKeyStoreManager;
+    if (custom != null) {
+      return custom;
+    }
+    final walletDir = znnDefaultWalletDirectory;
+    final current = _defaultKeyStoreManager;
+    if (current == null || current.walletPath.path != walletDir.path) {
+      _defaultKeyStoreManager = KeyStoreManager(walletPath: walletDir);
+    }
+    return _defaultKeyStoreManager!;
   }
 
-  Future<bool> requiresPoW(AccountBlockTemplate transaction, {WalletAccount? blockSigningKey}) async {
+  set keyStoreManager(WalletManager manager) {
+    _customKeyStoreManager = manager;
+    _defaultKeyStoreManager = null;
+  }
+
+  /// Clears any custom [keyStoreManager] override and cached default manager so
+  /// the next read of [keyStoreManager] resolves lazily from
+  /// [znnDefaultWalletDirectory].
+  void resetKeyStoreManager() {
+    _customKeyStoreManager = null;
+    _defaultKeyStoreManager = null;
+  }
+
+  Future<AccountBlockTemplate> send(
+    AccountBlockTemplate transaction, {
+    WalletAccount? currentKeyPair,
+    void Function(PowStatus)? generatingPowCallback,
+    waitForRequiredPlasma = false,
+  }) async {
+    currentKeyPair ??= defaultKeyPair;
+    if (currentKeyPair == null) throw noKeyPairSelectedException;
+    return BlockUtils.send(
+      transaction,
+      currentKeyPair,
+      generatingPowCallback: generatingPowCallback,
+      waitForRequiredPlasma: waitForRequiredPlasma,
+    );
+  }
+
+  Future<bool> requiresPoW(
+    AccountBlockTemplate transaction, {
+    WalletAccount? blockSigningKey,
+  }) async {
     blockSigningKey ??= defaultKeyPair;
-    return BlockUtils.requiresPoW(transaction, blockSigningKey: blockSigningKey);
+    return BlockUtils.requiresPoW(
+      transaction,
+      blockSigningKey: blockSigningKey,
+    );
   }
 }
