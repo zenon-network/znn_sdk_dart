@@ -129,6 +129,8 @@ void main() {
     test(
       'Android throws ZnnSdkException when libpow_links.so cannot be opened',
       () {
+        var openProcessCalled = false;
+        var openExecutableCalled = false;
         var fileExistsCalled = false;
         var pubCacheResolved = false;
         var pubCacheListed = false;
@@ -138,10 +140,14 @@ void main() {
             isAndroid: true,
             openLibrary:
                 (libPath) => throw ArgumentError('Failed to load $libPath'),
-            openProcess:
-                () => fail('Android must not call DynamicLibrary.process'),
-            openExecutable:
-                () => fail('Android must not call DynamicLibrary.executable'),
+            openProcess: () {
+              openProcessCalled = true;
+              return DynamicLibrary.executable();
+            },
+            openExecutable: () {
+              openExecutableCalled = true;
+              return DynamicLibrary.executable();
+            },
             fileExists: (_) {
               fileExistsCalled = true;
               return false;
@@ -163,6 +169,8 @@ void main() {
             ),
           ),
         );
+        expect(openProcessCalled, isFalse);
+        expect(openExecutableCalled, isFalse);
         expect(fileExistsCalled, isFalse);
         expect(pubCacheResolved, isFalse);
         expect(pubCacheListed, isFalse);
